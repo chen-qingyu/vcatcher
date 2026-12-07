@@ -1,0 +1,54 @@
+[project]
+name = "vcatcher"
+version = "0.1.0"
+description = "Video Catcher - local-only webpage video stream capture and archiving tool"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    # Upper bounds are the next breaking release: `>=x.y,<x+1` for 1.0+, and
+    # `>=0.y,<0.(y+1)` for 0.x (its minor version is the breaking one).
+    "typer>=0.29,<0.30",
+    "rich>=15.0,<16",
+    "httpx>=0.29,<0.30",
+    "playwright>=1.65,<2",
+    "fastapi>=0.165,<0.166",
+    "uvicorn>=0.56,<0.57",
+    "tomli-w>=1.2,<2",
+    # Proxy capture is on by default, so mitmproxy is a regular dependency.
+    "mitmproxy>=12.3,<13",
+    "cryptography>=50.0,<51",
+]
+
+[project.scripts]
+vcatcher = "vcatcher.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2,<10",
+    "pytest-xdist>=3.8,<4",
+    "ruff>=0.17,<0.18",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vcatcher"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Run modules in parallel: the full suite drops from ~22s to ~10s.
+# Use `uv run pytest -n0` for serial runs while debugging.
+addopts = "-q -n auto"
+filterwarnings = [
+    # Emitted by FastAPI's TestClient shim; fixed upstream, not our code.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

@@ -1,0 +1,57 @@
+# vcatcher 配置示例
+# 源码目录下默认数据目录是 <项目>/.vcatcher（可用 VCATCHER_HOME 覆盖）。
+# 用 `vcatcher config init` 可生成到默认位置，`vcatcher config` 列出全部配置项与说明。
+# 这里只列出值得按需调整的项；其余都已内定成合理值，写进来会当作未知配置项报错。
+
+[general]
+# 成品保存目录。留空 = 项目下的 downloads；相对路径按当前工作目录解析。
+output_dir = ""
+# 分片与合并中间文件目录，最占磁盘。留空 = <数据目录>/work，可指到别的盘。
+work_dir = ""
+# 合并成功后是否保留分片。默认删除以省磁盘；下载失败时分片总会保留，方便续传。
+keep_segments = false
+
+[capture]
+# 无窗口运行。需要登录、过验证码或站点反爬严格时关掉。
+headless = false
+# chromium＝Playwright 自带；msedge / chrome＝系统浏览器，自带 H.264/AAC 解码，更不容易被风控识别。
+channel = "chromium"
+# 「开始识别」后自动停止监听的上限秒数；不会关闭浏览器。
+listen_seconds = 3600.0
+# 识别到媒体就自动下载。签名或令牌会过期的站点建议开启。
+auto_download = true
+# 时长达到该值（秒）或大小达到 min_size_mb 的媒体才自动下载；
+# 预告片、广告、缩略图这类小文件留在列表里手动决定（面板中默认折叠）。
+auto_download_min_seconds = 60.0
+auto_download_min_size_mb = 3.0
+
+# mitmproxy 兜底抓包：浏览器 → mitmproxy → 上游代理（Clash）→ 互联网。
+# 默认开启，没有 Clash 时自动直连，不影响捕获；监听端口自动挑空闲端口。
+[capture.proxy]
+# 用 mitmproxy 抓包，能拿到 CDP 看不到的请求。
+enabled = true
+# 上游代理地址，Clash Verge 默认 7897；需要认证时写成 http://user:pass@host:port。
+# 端口不通会自动探测常见端口，仍找不到则以直连模式运行。
+upstream = "http://127.0.0.1:7897"
+
+[download]
+# 同时下载几个任务。
+concurrency = 4
+# 单个 HLS/DASH 任务同时下载几个分片；长视频调大更有效。
+segment_workers = 4
+# 单个请求的失败重试次数（只重试 408/429/5xx 与网络错误）。
+retries = 3
+# 限速，单位 KiB/s；0 = 不限速。
+rate_limit_kbps = 0
+# 下载走哪个代理。留空 = 直连（抓包时复用实际生效的上游）。
+proxy = ""
+
+[ffmpeg]
+# ffmpeg 可执行文件路径，留空 = 从 PATH 查找。
+path = ""
+
+[panel]
+# 面板端口，重启面板生效（也可用 `vcatcher panel --port`）。
+port = 8765
+# 启动面板时自动用默认浏览器打开页面。
+auto_open = true
