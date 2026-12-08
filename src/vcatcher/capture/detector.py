@@ -1,0 +1,611 @@
+"""Turn wire observations into deduplicated, enriched media tasks.
+
+HLS/DASH manifests are fetched and parsed on discovery, so a task already knows
+its segments, duration, DRM status and audio track before it is downloaded.
+"""
+
+import logging
+from collections.abc import Callable
+
+import httpx
+
+from ..config import DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT, Settings
+from ..media.classify import MANIFEST_KINDS, looks_like_segment
+from ..media.dash import ManifestError, parse_manifest, select_representation
+from ..media.hls import PlaylistError, parse_playlist, select_variant
+from ..models import MediaKind, MediaTask, TaskStatus, human_size, make_task_id
+from ..store import Store
+from .cdp import MediaObservation
+from .injector import BlobInfo, MediaElement, ProbeSnapshot
+from .proxy import resolve_download_proxy
+
+logger = logging.getLogger("vcatcher.detector")
+
+
+class ManifestFetcher:
+    """Fetch a playlist with the request headers observed in the browser."""
+
+    def __init__(self, timeout: float = 20.0, user_agent: str = "", proxy: str = "") -> None:
+        self.timeout = timeout
+        self.user_agent = user_agent
+        self.proxy = proxy
+
+    def fetch(self, url: str, headers: dict[str, str]) -> str:
+        request_headers = prepare_headers(headers, self.user_agent)
+        with httpx.Client(
+            timeout=self.timeout,
+            follow_redirects=True,
+            headers=request_headers,
+            proxy=self.proxy or None,
+        ) as client:
+            response = client.get(url)
+            response.raise_for_status()
+            return response.text
+
+
+def prepare_headers(headers: dict[str, str], user_agent: str = "") -> dict[str, str]:
+    """Keep auth-relevant headers, drop hop-by-hop / range headers."""
+    prepared: dict[str, str] = {}
+    for key, value in headers.items():
+        name = key.lower()
+        if not value or name.startswith(":"):
+            continue
+        if name in {"range", "content-length", "host", "connection", "accept-encoding"}:
+            continue
+        prepared[name] = value
+    if user_agent and "user-agent" not in prepared:
+        prepared["user-agent"] = user_agent
+    return prepared
+
+
+def parse_cookie_header(raw: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for part in raw.split(";"):
+        name, _, value = part.strip().partition("=")
+        if name:
+            cookies[name] = value
+    return cookies
+
+
+class MediaDetector:
+    """Stateful detector shared by one capture session."""
+
+    def __init__(
+        self,
+        store: Store,
+        settings: Settings,
+        *,
+        on_new: Callable[[MediaTask], None] | None = None,
+        on_update: Callable[[MediaTask], None] | None = None,
+        fetcher: ManifestFetcher | None = None,
+    ) -> None:
+        self.store = store
+        self.settings = settings
+        self.on_new = on_new
+        self.on_update = on_update
+        self.fetcher = fetcher or ManifestFetcher(
+            timeout=DOWNLOAD_TIMEOUT,
+            user_agent=DEFAULT_USER_AGENT,
+            proxy=resolve_download_proxy(settings),
+        )
+        # Proxy events carry no page context; the capture loop keeps this fresh.
+        self.current_page_url = ""
+        self.current_title = ""
+        self.session_ids: list[str] = []
+        self._variant_index: dict[str, str] = {}
+        self._manifest_task_ids: list[str] = []
+        self._known_manifest_pages: set[str] = self._load_known_manifest_pages()
+        # DRM can be detected before any task exists for a page.
+        self._drm_pages: dict[str, list[str]] = {}
+        # Likewise the player's duration, which auto-download uses as a filter.
+        self._page_durations: dict[str, float] = {}
+        self._probe_seen: set[tuple[str, str]] = set()
+
+    def handle(self, obs: MediaObservation) -> MediaTask | None:
+        if obs.kind is None:
+            return None
+        if not obs.page_url:
+            obs.page_url = self.current_page_url
+        if not obs.title:
+            obs.title = self.current_title
+        if obs.kind is MediaKind.BLOB:
+            return self._handle_blob(obs)
+        if self._is_tracked_fragment(obs.url, obs.page_url):
+            return None
+
+        owner = self._variant_index.get(obs.url)
+        if owner:
+            task = self.store.get_task(owner)
+            if task is not None:
+                self._merge(task, obs)
+                self.store.upsert_task(task)
+                return task
+
+        # Players often start on a rendition we did not pick; fold it in.
+        related = self._find_alternate_rendition(obs.url, obs.page_url)
+        if related is not None:
+            self._variant_index[obs.url] = related.id
+            renditions = related.extra.setdefault("alt_renditions", [])
+            if isinstance(renditions, list) and obs.url not in renditions:
+                renditions.append(obs.url)
+            self._merge(related, obs)
+            self.store.upsert_task(related)
+            return related
+
+        task = self.store.get_task(make_task_id(obs.url))
+        is_new = task is None
+        if task is None:
+            task = MediaTask(
+                id=make_task_id(obs.url),
+                url=obs.url,
+                kind=obs.kind,
+                source=obs.source,
+            )
+        self._merge(task, obs)
+
+        if task.kind in MANIFEST_KINDS and not task.segments and not task.extra.get("enrich_failed"):
+            if is_new:
+                # Insert first: enrichment writes task_logs rows (FK to tasks).
+                self.store.upsert_task(task)
+            self._enrich(task)
+        elif not task.is_playlist and task.status is TaskStatus.DISCOVERED:
+            task.status = TaskStatus.READY
+
+        if task.kind in MANIFEST_KINDS and task.segments:
+            self._absorb_mse_placeholders(task)
+
+        if task.page_url in self._drm_pages and not task.extra.get("drm"):
+            task.extra["drm"] = True
+            task.extra["drm_signals"] = self._drm_pages[task.page_url]
+        self._apply_duration(task)
+
+        self.store.upsert_task(task)
+        self._track(task)
+        if is_new:
+            self.store.add_log(task.id, f"识别到 {task.kind.value} 媒体（来源 {obs.source}）")
+            self._emit(self.on_new, task)
+        else:
+            self._emit(self.on_update, task)
+        return task
+
+    def _merge(self, task: MediaTask, obs: MediaObservation) -> None:
+        if obs.mime and not task.mime:
+            task.mime = obs.mime
+        if obs.page_url:
+            task.page_url = obs.page_url
+        if obs.title and not task.title:
+            task.title = obs.title
+        # A playlist's byte size is not the media size; only whole files count.
+        if obs.size_bytes and task.kind not in MANIFEST_KINDS:
+            task.size_bytes = obs.size_bytes
+        if obs.source == "blob":
+            task.source = "blob"
+        sources = task.extra.setdefault("sources", [])
+        if isinstance(sources, list) and obs.source and obs.source not in sources:
+            sources.append(obs.source)
+        task.headers.update(obs.headers)
+        cookie_header = task.headers.get("cookie")
+        if cookie_header:
+            task.cookies.update(parse_cookie_header(cookie_header))
+        task.extra.setdefault("resource_type", obs.resource_type)
+
+    def _enrich(self, task: MediaTask) -> None:
+        try:
+            text = self.fetcher.fetch(task.url, task.headers)
+            if task.kind is MediaKind.HLS:
+                self._enrich_hls(task, text)
+            else:
+                self._enrich_dash(task, text)
+        except (httpx.HTTPError, PlaylistError, ManifestError, ValueError, OSError) as exc:
+            task.extra["enrich_failed"] = True
+            task.extra["enrich_error"] = str(exc)[:300]
+            self.store.add_log(task.id, f"解析播放列表失败：{exc}", "WARNING")
+            logger.info("playlist parse failed for %s: %s", task.url, exc)
+            return
+
+        if task.extra.get("drm"):
+            message = "检测到 DRM 加密，可能无法下载"
+            self.store.add_log(task.id, message, "WARNING")
+            logger.warning("%s: %s", task.id, message)
+        task.status = TaskStatus.READY
+        task.error = ""
+        self._known_manifest_pages.add(task.page_url)
+        self._known_manifest_pages.add(task.url)
+        if task.id not in self._manifest_task_ids:
+            self._manifest_task_ids.append(task.id)
+        self.store.add_log(
+            task.id,
+            f"已解析 {task.segment_count} 个分片"
+            + (f"，时长 {task.duration_seconds:.1f}s" if task.duration_seconds else ""),
+        )
+
+    def _enrich_hls(self, task: MediaTask, text: str) -> None:
+        playlist = parse_playlist(text, task.url)
+        task.extra["variants"] = [
+            {
+                "bandwidth": variant.bandwidth,
+                "resolution": list(variant.resolution) if variant.resolution else None,
+                "uri": variant.uri,
+            }
+            for variant in playlist.variants
+        ]
+        if playlist.is_master:
+            variant = select_variant(playlist)
+            task.extra["master_url"] = task.url
+            task.extra["variant"] = variant.label
+            task.extra["variant_url"] = variant.uri
+            media_text = self.fetcher.fetch(variant.uri, task.headers)
+            media = parse_playlist(media_text, variant.uri)
+            self._variant_index[variant.uri] = task.id
+            self._known_manifest_pages.add(variant.uri)
+        else:
+            media = playlist
+
+        task.segments = media.segments
+        task.size_bytes = None
+        if media.init_segment is not None:
+            task.extra["init_url"] = media.init_segment.url
+        task.extra["hls"] = {
+            "target_duration": media.target_duration,
+            "media_sequence": media.media_sequence,
+            "end_list": media.end_list,
+            "warnings": media.warnings,
+        }
+        if media.has_drm:
+            task.extra["drm"] = True
+
+    def _enrich_dash(self, task: MediaTask, text: str) -> None:
+        manifest = parse_manifest(text, task.url)
+        task.extra["live"] = manifest.is_live
+        task.extra["representations"] = [
+            {
+                "id": rep.id,
+                "kind": rep.kind,
+                "bandwidth": rep.bandwidth,
+                "height": rep.height,
+                "codecs": rep.codecs,
+            }
+            for rep in manifest.representations
+        ]
+        try:
+            rep = select_representation(manifest, "video")
+        except ManifestError:
+            rep = select_representation(manifest)
+        task.extra["representation"] = rep.label
+        task.segments = rep.segments
+        task.size_bytes = None
+        if rep.init_url:
+            task.extra["init_url"] = rep.init_url
+
+        audios = manifest.audio_representations
+        if audios:
+            audio = max(audios, key=lambda item: item.bandwidth)
+            task.extra["audio"] = {
+                "id": audio.id,
+                "label": audio.label,
+                "init_url": audio.init_url,
+                "segments": [seg.url for seg in audio.segments],
+                "duration": audio.total_duration,
+            }
+        if manifest.has_drm:
+            task.extra["drm"] = True
+        if manifest.warnings:
+            task.extra.setdefault("manifest_warnings", []).extend(manifest.warnings)
+
+    def _handle_blob(self, obs: MediaObservation) -> MediaTask:
+        task_id = make_task_id(f"{obs.page_url}|{obs.url}")
+        task = self.store.get_task(task_id)
+        if task is None:
+            task = MediaTask(
+                id=task_id,
+                url=obs.url,
+                kind=MediaKind.BLOB,
+                source="blob",
+                mime=obs.mime,
+                page_url=obs.page_url,
+                title=obs.title,
+                status=TaskStatus.SKIPPED,
+                error=self._blob_error(obs.page_url),
+            )
+            task.extra["downloadable"] = False
+            task.headers.update(obs.headers)
+            self.store.upsert_task(task)
+            self.store.add_log(task.id, "发现 blob 媒体地址，暂不可直接下载", "WARNING")
+            self._track(task)
+            self._emit(self.on_new, task)
+        return task
+
+    def _blob_error(self, page_url: str) -> str:
+        if self._page_manifest_tasks(page_url):
+            return "blob: 由清单分片拼接而成，请下载同页面的 HLS/DASH 任务"
+        return "blob: URL 无法直接下载（未能找到可下载的清单）"
+
+    def ingest_probe(
+        self, snapshot: ProbeSnapshot, page_url: str, title: str = ""
+    ) -> list[MediaTask]:
+        """Fold page-probe results into tasks. Returns tasks that changed."""
+        if not page_url:
+            return []
+
+        touched: list[MediaTask] = []
+        signals = snapshot.drm_signals
+        if signals:
+            touched.extend(self._mark_page_drm(page_url, signals))
+
+        codecs = snapshot.codecs
+        if codecs:
+            touched.extend(self._annotate_page(page_url, codecs, snapshot))
+        touched.extend(self._record_duration(page_url, snapshot))
+
+        for blob_url, info in snapshot.mse_blobs.items():
+            task = self._upsert_mse_task(blob_url, info, page_url, title, snapshot)
+            if task is not None:
+                touched.append(task)
+        return _unique(touched)
+
+    def _mark_page_drm(self, page_url: str, signals: list[str]) -> list[MediaTask]:
+        first_time = page_url not in self._drm_pages
+        self._drm_pages[page_url] = signals
+        touched: list[MediaTask] = []
+        for task in self._page_tasks(page_url):
+            if task.extra.get("drm"):
+                continue
+            task.extra["drm"] = True
+            task.extra["drm_signals"] = signals
+            self.store.upsert_task(task)
+            if first_time:
+                self.store.add_log(
+                    task.id, f"检测到 DRM（{', '.join(signals)}），可能无法下载", "WARNING"
+                )
+            touched.append(task)
+        if first_time and not touched:
+            logger.info("DRM detected on %s before any task: %s", page_url, signals)
+        return touched
+
+    def _annotate_page(
+        self, page_url: str, codecs: list[str], snapshot: ProbeSnapshot
+    ) -> list[MediaTask]:
+        touched: list[MediaTask] = []
+        for task in self._page_tasks(page_url):
+            changed = False
+            if not task.extra.get("mse"):
+                task.extra["mse"] = True
+                changed = True
+            if task.extra.get("mse_codecs") != codecs:
+                task.extra["mse_codecs"] = codecs
+                changed = True
+            if snapshot.appended_bytes and not task.extra.get("mse_appended_bytes"):
+                task.extra["mse_appended_bytes"] = snapshot.appended_bytes
+                changed = True
+            if changed:
+                self.store.upsert_task(task)
+                touched.append(task)
+        return touched
+
+    def _record_duration(self, page_url: str, snapshot: ProbeSnapshot) -> list[MediaTask]:
+        """Remember what the player says the media is long (used by auto-download)."""
+        playable = max((element.duration or 0.0 for element in snapshot.elements), default=0.0)
+        if playable < 1:
+            return []
+        self._page_durations[page_url] = round(playable, 3)
+        touched: list[MediaTask] = []
+        for task in self._page_tasks(page_url):
+            if self._apply_duration(task):
+                self.store.upsert_task(task)
+                touched.append(task)
+        return touched
+
+    def _apply_duration(self, task: MediaTask) -> bool:
+        duration = self._page_durations.get(task.page_url)
+        if not duration or task.kind is MediaKind.BLOB or task.extra.get("probe_duration"):
+            return False
+        # A playlist already knows its own length; the page element describes
+        # the main video, which is usually not the 6-second ad manifest.
+        if task.is_playlist and task.duration_seconds:
+            return False
+        # A two-hour page cannot be a sub-2 MiB file: that is an ad, a preview
+        # or a fragment. Reusing the page duration makes it pass auto-download
+        # thresholds and shows up as a full-length video in the panel.
+        if task.size_bytes and task.size_bytes < 2 * 1024 * 1024 and duration > 300:
+            return False
+        task.extra["probe_duration"] = duration
+        return True
+
+    def _upsert_mse_task(
+        self,
+        blob_url: str,
+        info: BlobInfo,
+        page_url: str,
+        title: str,
+        snapshot: ProbeSnapshot,
+    ) -> MediaTask | None:
+        manifest_tasks = self._page_manifest_tasks(page_url)
+        if manifest_tasks:
+            # The real media is already known; just record that it was played
+            # through MSE and which blob it used.
+            owner = manifest_tasks[0]
+            if owner.extra.get("mse_blob") != blob_url:
+                owner.extra["mse_blob"] = blob_url
+                owner.extra["mse"] = True
+                if snapshot.codecs:
+                    owner.extra["mse_codecs"] = snapshot.codecs
+                self.store.upsert_task(owner)
+            return owner
+
+        key = (page_url, blob_url)
+        if key in self._probe_seen:
+            return None
+        self._probe_seen.add(key)
+
+        task_id = make_task_id(f"{page_url}|{blob_url}|mse")
+        existing = self.store.get_task(task_id)
+        if existing is not None:
+            return None
+
+        element = self._element_for(snapshot, blob_url)
+        task = MediaTask(
+            id=task_id,
+            url=blob_url,
+            kind=MediaKind.BLOB,
+            source="mse",
+            mime=info.type,
+            page_url=page_url,
+            title=title,
+            status=TaskStatus.SKIPPED,
+            error="MSE 流没有可直接下载的地址（页面未暴露清单），已记录以便排查",
+        )
+        task.extra.update(
+            {
+                "downloadable": False,
+                "mse": True,
+                "mse_codecs": snapshot.codecs,
+                "mse_source": info.mse_id,
+                "mse_appended_bytes": snapshot.appended_bytes,
+            }
+        )
+        if element is not None:
+            task.extra["mse_resolution"] = [element.width, element.height]
+            if element.duration:
+                task.extra["mse_duration"] = round(element.duration, 3)
+        if page_url in self._drm_pages:
+            task.extra["drm"] = True
+            task.extra["drm_signals"] = self._drm_pages[page_url]
+
+        self.store.upsert_task(task)
+        self.store.add_log(
+            task.id,
+            "页面通过 MediaSource 播放但不暴露清单：" + ", ".join(snapshot.codecs or ["未知编码"]),
+            "WARNING",
+        )
+        self._track(task)
+        self._emit(self.on_new, task)
+        return task
+
+    def _absorb_mse_placeholders(self, manifest_task: MediaTask) -> None:
+        """Fold MSE placeholder tasks into the manifest task that replaces them.
+
+        The page probe can spot the ``blob:`` sink before the manifest request
+        arrives; once we know the real stream, the placeholder is redundant.
+        """
+        for placeholder in self._page_tasks(manifest_task.page_url):
+            if (
+                placeholder.id == manifest_task.id
+                or placeholder.source != "mse"
+                or placeholder.kind is not MediaKind.BLOB
+            ):
+                continue
+            manifest_task.extra["mse"] = True
+            manifest_task.extra["mse_blob"] = placeholder.url
+            codecs = placeholder.extra.get("mse_codecs")
+            if codecs:
+                manifest_task.extra["mse_codecs"] = codecs
+            self.store.delete_task(placeholder.id)
+            self.session_ids.remove(placeholder.id)
+            self.store.add_log(
+                manifest_task.id, "blob/MSE 占位任务已合并到本任务（同一播放器实例）"
+            )
+            logger.debug("merged MSE placeholder %s into %s", placeholder.id, manifest_task.id)
+
+    @staticmethod
+    def _element_for(snapshot: ProbeSnapshot, blob_url: str) -> MediaElement | None:
+        for element in snapshot.elements:
+            if element.active_url == blob_url:
+                return element
+        return None
+
+    def _page_tasks(self, page_url: str) -> list[MediaTask]:
+        tasks: list[MediaTask] = []
+        for task_id in self.session_ids:
+            task = self.store.get_task(task_id)
+            if task is not None and task.page_url == page_url:
+                tasks.append(task)
+        return tasks
+
+    def _page_manifest_tasks(self, page_url: str) -> list[MediaTask]:
+        tasks: list[MediaTask] = []
+        for task_id in self._manifest_task_ids:
+            task = self.store.get_task(task_id)
+            if (
+                task is not None
+                and task.page_url == page_url
+                and task.kind in MANIFEST_KINDS
+                and task.segments
+            ):
+                tasks.append(task)
+        return tasks
+
+    def _track(self, task: MediaTask) -> None:
+        if task.id not in self.session_ids:
+            self.session_ids.append(task.id)
+
+    def _find_alternate_rendition(self, url: str, page_url: str) -> MediaTask | None:
+        for task_id in self._manifest_task_ids:
+            task = self.store.get_task(task_id)
+            if task is None or task.page_url != page_url:
+                continue
+            for variant in task.extra.get("variants") or []:
+                if isinstance(variant, dict) and variant.get("uri") == url:
+                    return task
+        return None
+
+    def _is_tracked_fragment(self, url: str, page_url: str) -> bool:
+        if not looks_like_segment(url):
+            return False
+        return page_url in self._known_manifest_pages
+
+    def _load_known_manifest_pages(self) -> set[str]:
+        """Seed session state from previous runs.
+
+        Re-capturing the same page must not create a second task for the
+        rendition the player happens to request first, so the variant index and
+        the manifest task list are rebuilt from the database.
+        """
+        pages: set[str] = set()
+        for kind in ("hls", "dash"):
+            for task in self.store.list_tasks(kind=kind, limit=200):
+                if task.page_url:
+                    pages.add(task.page_url)
+                if task.segments and task.id not in self._manifest_task_ids:
+                    self._manifest_task_ids.append(task.id)
+                for variant in task.extra.get("variants") or []:
+                    uri = variant.get("uri") if isinstance(variant, dict) else None
+                    if uri and uri not in self._variant_index:
+                        self._variant_index[str(uri)] = task.id
+        return pages
+
+    def _emit(self, callback: Callable[[MediaTask], None] | None, task: MediaTask) -> None:
+        if callback is None:
+            return
+        try:
+            callback(task)
+        except Exception:  # noqa: BLE001 - UI callbacks must never break capture
+            logger.debug("detector callback failed", exc_info=True)
+
+
+def _unique(tasks: list[MediaTask]) -> list[MediaTask]:
+    """Collapse duplicates to the newest object, keeping first-seen order."""
+    order: list[str] = []
+    latest: dict[str, MediaTask] = {}
+    for task in tasks:
+        if task.id not in latest:
+            order.append(task.id)
+        latest[task.id] = task
+    return [latest[task_id] for task_id in order]
+
+
+def summarize_task(task: MediaTask) -> str:
+    """One-line description used by the capture console output."""
+    parts = [task.kind.value]
+    if task.extra.get("variant"):
+        parts.append(str(task.extra["variant"]))
+    elif task.extra.get("representation"):
+        parts.append(str(task.extra["representation"]))
+    if task.extra.get("mse"):
+        parts.append("MSE")
+    if task.extra.get("drm"):
+        parts.append("DRM")
+    if task.segment_count:
+        parts.append(f"{task.segment_count} 分片")
+    if task.size_bytes:
+        parts.append(human_size(task.size_bytes))
+    return " · ".join(parts)
