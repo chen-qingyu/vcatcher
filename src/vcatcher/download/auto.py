@@ -1,0 +1,265 @@
+"""Download tasks while capture is still running.
+
+Signed media URLs expire within minutes, so the download starts as soon as a
+task is ready: candidates for one page are collected for a short settle window
+and only the best one is downloaded, on a background thread.
+
+Only real videos are downloaded automatically — a task must be longer than
+``min_seconds`` or bigger than ``min_size``; teasers, ads and thumbnails are
+left for the user to pick manually.
+"""
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..config import Settings
+from ..models import MediaKind, MediaTask, TaskStatus, human_size
+from ..store import Store
+from .pipeline import PipelineError, TaskPipeline
+from .progress import ProgressEvent
+
+logger = logging.getLogger("vcatcher.auto")
+
+DEFAULT_SETTLE_SECONDS = 3.0
+DEFAULT_MIN_SECONDS = 60.0
+DEFAULT_MIN_SIZE_MB = 3.0
+# Auto downloads run for minutes; one line every 10s is enough to show they are
+# alive without drowning the task-discovery events in the panel feed.
+PROGRESS_INTERVAL = 10.0
+# Reasons the user benefits from seeing; blob/MSE placeholders are already
+# announced by the capture console and would only add noise.
+_NOTABLE = ("DRM", "直播")
+
+
+def qualifies(task: MediaTask, min_seconds: float, min_size_mb: float) -> bool:
+    """True when the task is big enough to be downloaded without asking."""
+    duration = task.effective_duration or 0.0
+    size = task.size_bytes or 0
+    return duration >= min_seconds or size >= min_size_mb * 1024 * 1024
+
+
+@dataclass(slots=True)
+class AutoEvent:
+    """Something the auto downloader did, for the CLI to render."""
+
+    #: started | progress | finished | failed | skipped
+    kind: str
+    task: MediaTask
+    message: str = ""
+    output: Path | None = None
+    # Filled for "progress" so the panel can draw a real bar.
+    completed: int = 0
+    total: int = 0
+    bytes_done: int = 0
+    bytes_total: int | None = None
+
+
+class AutoDownloader:
+    """Collect candidates, pick one per page, download in the background."""
+
+    def __init__(
+        self,
+        store: Store,
+        settings: Settings,
+        *,
+        settle: float = DEFAULT_SETTLE_SECONDS,
+        min_seconds: float = DEFAULT_MIN_SECONDS,
+        min_size_mb: float = DEFAULT_MIN_SIZE_MB,
+        on_event: Callable[[AutoEvent], None] | None = None,
+    ) -> None:
+        self.store = store
+        self.settings = settings
+        self.settle = settle
+        self.min_seconds = min_seconds
+        self.min_size_mb = min_size_mb
+        self.on_event = on_event
+        self._lock = threading.Lock()
+        self._candidates: dict[str, dict[str, MediaTask]] = {}
+        self._deadlines: dict[str, float] = {}
+        self._started: set[str] = set()
+        self._announced: set[str] = set()
+        self._threads: list[threading.Thread] = []
+
+    def offer(self, task: MediaTask) -> None:
+        """Consider a task the detector just produced (called from capture)."""
+        reason, notable = self._reject(task)
+        key = page_key(task)
+        event: AutoEvent | None = None
+        with self._lock:
+            if reason:
+                if notable and task.id not in self._announced:
+                    self._announced.add(task.id)
+                    event = AutoEvent("skipped", task, reason)
+            elif key not in self._started:
+                self._candidates.setdefault(key, {})[task.id] = task
+                self._deadlines[key] = time.monotonic() + self.settle
+        if event is not None:
+            self._emit(event)
+
+    def tick(self) -> None:
+        """Start downloads whose settle window has passed."""
+        now = time.monotonic()
+        with self._lock:
+            due = [
+                key
+                for key, deadline in self._deadlines.items()
+                if deadline <= now and key not in self._started
+            ]
+        for key in due:
+            self._start(key)
+
+    def finish(self) -> int:
+        """Start anything still pending and wait; returns threads left running."""
+        with self._lock:
+            pending = [key for key in self._deadlines if key not in self._started]
+        for key in pending:
+            self._start(key)
+
+        threads = list(self._threads)
+        try:
+            for thread in threads:
+                while thread.is_alive():
+                    thread.join(0.2)
+        except KeyboardInterrupt:
+            logger.info("auto download wait interrupted; partial segments stay resumable")
+        return sum(1 for thread in threads if thread.is_alive())
+
+    @property
+    def active(self) -> bool:
+        return any(thread.is_alive() for thread in self._threads)
+
+    def _start(self, key: str) -> None:
+        with self._lock:
+            if key in self._started:
+                return
+            candidates = list(self._candidates.pop(key, {}).values())
+            self._deadlines.pop(key, None)
+            if not candidates:
+                return
+            best = max(candidates, key=_score)
+            self._started.add(key)
+            thread = threading.Thread(
+                target=self._run, args=(best,), name=f"vcatcher-auto-{best.id}", daemon=True
+            )
+            self._threads.append(thread)
+        self._emit(AutoEvent("started", best))
+        thread.start()
+
+    def _run(self, task: MediaTask) -> None:
+        last_progress = 0.0
+        completed = 0
+        total = 0
+
+        def on_progress(event: ProgressEvent) -> None:
+            nonlocal last_progress, completed, total
+            # Segment downloads also notify per byte; keep the last segment
+            # counters so a byte-only tick still reports the real position.
+            if event.total:
+                completed = event.completed
+                total = event.total
+            now = time.monotonic()
+            if not event.finished and now - last_progress < PROGRESS_INTERVAL:
+                return
+            last_progress = now
+            # A playlist reports per-segment sizes too; only whole-file byte
+            # totals are meaningful for the percentage.
+            bytes_total = None if task.is_playlist else (event.bytes_total or task.size_bytes)
+            self._emit(
+                AutoEvent(
+                    "progress",
+                    task,
+                    _progress_message(event, completed, total),
+                    completed=completed,
+                    total=total,
+                    bytes_done=event.bytes_done,
+                    bytes_total=bytes_total,
+                )
+            )
+
+        try:
+            # Reload: the capture loop may have merged more segments meanwhile.
+            fresh = self.store.get_task(task.id) or task
+            outcome = TaskPipeline(self.store, self.settings, on_progress=on_progress).run(fresh)
+        except PipelineError as exc:
+            self._emit(AutoEvent("failed", task, str(exc)))
+        except Exception as exc:  # noqa: BLE001 - capture must survive anything here
+            logger.exception("auto download crashed for %s", task.id)
+            self._emit(AutoEvent("failed", task, f"{type(exc).__name__}: {exc}"))
+        else:
+            self._emit(AutoEvent("finished", outcome.task, "", outcome.output))
+
+    def _reject(self, task: MediaTask) -> tuple[str, bool]:
+        """Return ``(reason, notable)``; an empty reason means "download me"."""
+        if task.status not in {TaskStatus.READY, TaskStatus.DISCOVERED}:
+            return "状态不是待下载", False
+        if task.extra.get("downloadable") is False or task.kind is MediaKind.BLOB:
+            return "没有可直接下载的地址（MSE/blob）", False
+        if not task.url.lower().startswith(("http://", "https://")):
+            return "地址不是 http(s)", False
+        if task.extra.get("drm"):
+            return "检测到 DRM，请手动确认是否下载", True
+        if task.extra.get("live") or _is_live_hls(task):
+            return "直播流没有固定分片列表，请手动决定", True
+        if task.is_playlist and not task.segments:
+            return "播放列表还没有解析出分片", False
+        if not qualifies(task, self.min_seconds, self.min_size_mb):
+            return (
+                f"时长 {task.effective_duration or 0:.0f}s / 大小 "
+                f"{(task.size_bytes or 0) / 1024 / 1024:.1f} MiB 低于自动下载阈值",
+                False,
+            )
+        return "", False
+
+    def _emit(self, event: AutoEvent) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(event)
+        except Exception:  # noqa: BLE001 - rendering must not kill a download
+            logger.debug("auto download event handler failed", exc_info=True)
+
+
+def page_key(task: MediaTask) -> str:
+    return task.page_url or task.url
+
+
+def _progress_message(event: ProgressEvent, completed: int, total: int) -> str:
+    if total:
+        return f"{completed}/{total} 分片"
+    if event.bytes_done:
+        return f"已下载 {human_size(event.bytes_done)}"
+    return "下载中"
+
+
+def _is_live_hls(task: MediaTask) -> bool:
+    hls = task.extra.get("hls")
+    return isinstance(hls, dict) and hls.get("end_list") is False
+
+
+def _score(task: MediaTask) -> tuple[int, int, int, int, int, int]:
+    """Rank candidates for the same page; bigger is better."""
+    height = 0
+    bandwidth = 0
+    for variant in task.extra.get("variants") or []:
+        if not isinstance(variant, dict):
+            continue
+        bandwidth = max(bandwidth, int(variant.get("bandwidth") or 0))
+        resolution = variant.get("resolution") or []
+        if len(resolution) == 2:
+            height = max(height, int(resolution[1] or 0))
+    for rep in task.extra.get("representations") or []:
+        if isinstance(rep, dict) and rep.get("kind", "video") == "video":
+            height = max(height, int(rep.get("height") or 0))
+            bandwidth = max(bandwidth, int(rep.get("bandwidth") or 0))
+    return (
+        1 if task.is_playlist else 0,
+        1 if task.extra.get("audio") else 0,
+        height,
+        bandwidth,
+        task.segment_count,
+        task.size_bytes or 0,
+    )

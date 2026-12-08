@@ -1,0 +1,614 @@
+"""Task pipeline: discovered media → downloaded, merged, verified local file.
+
+The pipeline is the only place that mutates task status, so every state change
+is paired with a persisted log line and survives a crash (status + on-disk files
+are enough to resume: existing complete segment files are skipped).
+"""
+
+import contextlib
+import logging
+import os
+import re
+import shutil
+import threading
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO
+from urllib.parse import urlsplit
+
+from ..config import MERGE_EXTRA_ARGS, MERGE_TIMEOUT, Settings
+from ..models import (
+    MediaKind,
+    MediaTask,
+    Segment,
+    TaskStatus,
+    human_duration,
+    human_size,
+)
+from ..store import Store
+from .client import Downloader, DownloadError, SegmentResult
+from .ffmpeg import (
+    FFmpegError,
+    MediaInfo,
+    concat_demuxer,
+    find_ffmpeg,
+    join_fragments,
+    mux,
+    probe,
+    remux,
+)
+from .fsutil import replace_with_retry
+from .progress import ProgressCallback
+
+logger = logging.getLogger("vcatcher.pipeline")
+
+_ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_LEVELS = {"INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
+LogCallback = Callable[[str, str], None]
+
+# Signed URLs (``?exp=…&sig=…``) and hotlink protection both surface as 401/403;
+# neither gets better by retrying, but re-capturing the page usually does.
+_ACCESS_HINT = (
+    "（HTTP {status}：服务器拒绝了请求，通常是签名/令牌已过期、链接已失效或需要登录。"
+    "重新运行 vcatcher capture 打开该页面，再用新任务下载即可。）"
+)
+
+
+def _access_hint(statuses: Iterable[int | None]) -> str:
+    denied = sorted({status for status in statuses if status in (401, 403)})
+    if not denied:
+        return ""
+    return _ACCESS_HINT.format(status="/".join(str(status) for status in denied))
+
+
+class PipelineError(RuntimeError):
+    """The task could not be completed; the message is user-facing."""
+
+
+# Two runs of the same task would write the same segment files and make the
+# final ``.part`` rename fail with WinError 32 (or worse, mix two producers).
+_ACTIVE: set[str] = set()
+_ACTIVE_LOCK = threading.Lock()
+
+if os.name == "nt":  # pragma: no cover - platform specific
+    import msvcrt
+
+    def _lock_file(handle: IO[bytes]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock_file(handle: IO[bytes]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+else:  # pragma: no cover - platform specific
+    import fcntl
+
+    def _lock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock_file(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _task_lock(task_id: str, lock_dir: Path) -> Iterable[None]:
+    """Exclusive per-task lock: one downloader per task, threads and processes."""
+    with _ACTIVE_LOCK:
+        if task_id in _ACTIVE:
+            raise PipelineError(f"任务 {task_id} 正在下载中（同一进程内已有下载线程）")
+        _ACTIVE.add(task_id)
+    handle: IO[bytes] | None = None
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        handle = (lock_dir / f"{task_id}.lock").open("a+b")
+        try:
+            _lock_file(handle)
+        except OSError:
+            raise PipelineError(f"任务 {task_id} 正在下载中（另一个进程正在写入）") from None
+        yield
+    finally:
+        if handle is not None:
+            with contextlib.suppress(OSError):
+                _unlock_file(handle)
+            handle.close()
+        with _ACTIVE_LOCK:
+            _ACTIVE.discard(task_id)
+
+
+@dataclass(slots=True)
+class PipelineOutcome:
+    task: MediaTask
+    output: Path | None
+    bytes: int = 0
+    segments: SegmentResult | None = None
+    work_dir: Path | None = None
+    already_done: bool = False
+
+
+def _needs_concat_demuxer(segments: Iterable[Segment]) -> bool:
+    """A discontinuity resets PTS; only the concat demuxer shifts it back."""
+    return any(segment.extra.get("discontinuity") for segment in segments)
+
+
+# MSE pages (Bilibili and friends) never expose an MPD; each DASH representation
+# arrives as its own URL named ``<resource>-1-<quality>.m4s``. Dropping the
+# trailing quality group yields the key that ties one media's tracks together.
+_TRACK_NAME_RE = re.compile(r"^(?P<stem>.+)-(?P<quality>\d+)(?P<ext>\.[A-Za-z0-9]+)$")
+
+
+def track_key(url: str) -> tuple[str, str] | None:
+    """``(stem, quality)`` for a per-track media URL, or ``None`` when unnamed."""
+    name = urlsplit(url).path.rsplit("/", 1)[-1]
+    match = _TRACK_NAME_RE.match(name)
+    if not match:
+        return None
+    return match.group("stem"), match.group("quality")
+
+
+def durations_match(first: float | None, second: float | None) -> bool:
+    """A companion track must cover the same media; allow encoders' rounding."""
+    if not first or not second:
+        return True
+    return abs(first - second) <= max(2.0, 0.02 * max(first, second))
+
+
+def safe_filename(raw: str, *, fallback: str = "video", limit: int = 80) -> str:
+    """Turn a page title into something every filesystem accepts."""
+    cleaned = _ILLEGAL.sub(" ", raw or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned:
+        return fallback
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit].rstrip(" .")
+    return cleaned or fallback
+
+
+class TaskPipeline:
+    """Download and merge one task, keeping the database in sync."""
+
+    def __init__(
+        self,
+        store: Store,
+        settings: Settings,
+        *,
+        on_progress: ProgressCallback | None = None,
+        on_log: LogCallback | None = None,
+    ) -> None:
+        self.store = store
+        self.settings = settings
+        self.on_progress = on_progress
+        self.on_log = on_log
+
+    def run(
+        self,
+        task: MediaTask,
+        *,
+        force: bool = False,
+        output_dir: Path | None = None,
+        keep_segments: bool | None = None,
+    ) -> PipelineOutcome:
+        self._guard_downloadable(task)
+        with _task_lock(task.id, self.settings.home / "locks"):
+            return self._run(task, force=force, output_dir=output_dir, keep_segments=keep_segments)
+
+    def _run(
+        self,
+        task: MediaTask,
+        *,
+        force: bool,
+        output_dir: Path | None,
+        keep_segments: bool | None,
+    ) -> PipelineOutcome:
+        target_dir = Path(output_dir) if output_dir else self.settings.output_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        keep = self.settings.general.keep_segments if keep_segments is None else keep_segments
+
+        if not force and task.status is TaskStatus.COMPLETED and task.output_path:
+            existing = Path(task.output_path)
+            if existing.exists() and existing.stat().st_size > 0:
+                self._log(task, "任务已完成，跳过（--force 可重新下载）")
+                return PipelineOutcome(task, existing, existing.stat().st_size, already_done=True)
+
+        work_dir = self.settings.work_dir / task.id
+        if force:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+        self._set_status(task, TaskStatus.DOWNLOADING, "")
+        try:
+            if task.is_playlist:
+                outcome = self._run_playlist(task, target_dir, work_dir, keep)
+            else:
+                outcome = self._run_file(task, target_dir, work_dir, keep, force)
+        except (DownloadError, FFmpegError, PipelineError, OSError) as exc:
+            message = str(exc)
+            task.status = TaskStatus.FAILED
+            task.error = message
+            self.store.update_status(task.id, TaskStatus.FAILED, error=message)
+            self._log(task, f"失败：{message}", "ERROR")
+            raise PipelineError(message) from exc
+
+        task.status = TaskStatus.COMPLETED
+        task.error = ""
+        task.output_path = str(outcome.output) if outcome.output else ""
+        if outcome.output is not None and outcome.output.exists():
+            task.size_bytes = outcome.output.stat().st_size
+        self.store.save_task(task)
+        self._log(task, f"完成：{outcome.output}（{human_size(outcome.bytes)}）")
+        return outcome
+
+    def _run_file(
+        self,
+        task: MediaTask,
+        target_dir: Path,
+        work_dir: Path,
+        keep: bool,
+        force: bool,
+    ) -> PipelineOutcome:
+        target = self._output_path(task, target_dir)
+        if force and target.exists():
+            target.unlink()
+
+        with self._downloader(task) as downloader:
+            try:
+                result = downloader.download_file(task.url, target)
+            except DownloadError as exc:
+                raise PipelineError(str(exc) + _access_hint([exc.status])) from exc
+
+        self._log(task, f"已下载 {human_size(result.bytes_written)}")
+
+        # A single URL can hold only one track. On MSE pages the matching track
+        # lives in a sibling task; fold it in instead of shipping a silent video
+        # (or a bare audio file).
+        info = None
+        exe = ""
+        try:
+            exe = find_ffmpeg(self.settings.ffmpeg.path)
+            info = probe(exe, target)
+        except FFmpegError as exc:
+            self._log(task, f"跳过轨道校验（{exc}）", "WARNING")
+        if info is not None:
+            merged = self._complete_tracks(task, target, info, exe, work_dir)
+            if merged is not None:
+                target = merged
+
+        if not keep:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        self._verify(task, target)
+        size = target.stat().st_size if target.exists() else result.bytes_written
+        return PipelineOutcome(task, target, size)
+
+    def _complete_tracks(
+        self,
+        task: MediaTask,
+        target: Path,
+        info: MediaInfo,
+        exe: str,
+        work_dir: Path,
+    ) -> Path | None:
+        """Mux the missing track from a sibling task of the same page, if any."""
+        want_audio = info.has_video and not info.has_audio
+        want_video = info.has_audio and not info.has_video
+        if not (want_audio or want_video):
+            return None
+
+        candidates = self._companion_candidates(task, want_audio=want_audio)
+        if not candidates:
+            return None
+
+        work_dir.mkdir(parents=True, exist_ok=True)
+        for index, candidate in enumerate(candidates):
+            source = self._local_track(candidate)
+            try:
+                if source is None:
+                    source = work_dir / f"companion-{index}{candidate.extension}"
+                    with self._downloader(candidate if candidate.headers else task) as downloader:
+                        downloader.download_file(candidate.url, source)
+                companion = probe(exe, source)
+            except (DownloadError, FFmpegError, OSError) as exc:
+                self._log(task, f"补轨候选 {candidate.id} 不可用：{exc}", "WARNING")
+                continue
+
+            if want_audio and not companion.has_audio:
+                continue
+            if want_video and not companion.has_video:
+                continue
+            if not durations_match(info.duration, companion.duration):
+                self._log(task, f"补轨候选 {candidate.id} 时长不一致，已忽略", "WARNING")
+                continue
+
+            video, audio = (target, source) if want_audio else (source, target)
+            temp = work_dir / f"merged{target.suffix}"
+            try:
+                merged = self._write_output(exe, video, audio, temp)
+            except PipelineError as exc:
+                self._log(task, f"补轨合并失败：{exc}", "WARNING")
+                continue
+
+            final = target.with_suffix(merged.suffix) if merged.suffix != target.suffix else target
+            if final != target and target.exists():
+                target.unlink(missing_ok=True)
+            replace_with_retry(merged, final)
+            self._log(task, f"已补全{'音轨' if want_audio else '视频轨'}：{candidate.url}")
+            self._mark_merged(task, candidate, candidates)
+            return final
+        return None
+
+    def _companion_candidates(self, task: MediaTask, *, want_audio: bool) -> list[MediaTask]:
+        """Same page, same track stem, opposite/missing track; best guesses first."""
+        own = track_key(task.url)
+        if own is None or not task.page_url:
+            return []
+        stem, _ = own
+
+        scored: list[tuple[tuple[int, int, int, str], MediaTask]] = []
+        for other in self.store.tasks_for_page(task.page_url):
+            if other.id == task.id or other.kind in {MediaKind.BLOB, MediaKind.HLS, MediaKind.DASH}:
+                continue
+            if other.extra.get("downloadable") is False or other.extra.get("merged_into"):
+                continue
+            if not other.url.lower().startswith(("http://", "https://")):
+                continue
+            key = track_key(other.url)
+            if key is None or key[0] != stem:
+                continue
+            media = other.extra.get("media_info")
+            known = isinstance(media, dict) and bool(
+                media.get("audio_codec") if want_audio else media.get("video_codec")
+            )
+            # Prefer a candidate whose codecs we already know, then one already on
+            # disk, then the smaller file (audio), then a stable id.
+            done = other.status is TaskStatus.COMPLETED and self._local_track(other) is not None
+            score = (0 if known else 1, 0 if done else 1, self._track_size(other), other.id)
+            scored.append((score, other))
+
+        scored.sort(key=lambda item: item[0])
+        return [other for _, other in scored[:3]]
+
+    @staticmethod
+    def _local_track(candidate: MediaTask) -> Path | None:
+        if candidate.status is not TaskStatus.COMPLETED or not candidate.output_path:
+            return None
+        path = Path(candidate.output_path)
+        return path if path.is_file() and path.stat().st_size > 0 else None
+
+    def _track_size(self, candidate: MediaTask) -> int:
+        if candidate.size_bytes:
+            return candidate.size_bytes
+        local = self._local_track(candidate)
+        return local.stat().st_size if local is not None else 0
+
+    def _mark_merged(
+        self, task: MediaTask, used: MediaTask, candidates: list[MediaTask]
+    ) -> None:
+        """Record that a sibling track is now part of ``task``'s output."""
+        used_key = track_key(used.url)
+        used_size = self._track_size(used)
+        merged = [used]
+        for other in candidates:
+            if other.id == used.id:
+                continue
+            key = track_key(other.url)
+            if key != used_key:
+                continue
+            # Same quality number and size is the same resource on another CDN.
+            other_size = self._track_size(other)
+            if used_size and other_size and other_size != used_size:
+                continue
+            merged.append(other)
+
+        for other in merged:
+            other.extra["merged_into"] = task.id
+            if other.status in {TaskStatus.READY, TaskStatus.DISCOVERED}:
+                other.status = TaskStatus.SKIPPED
+                other.error = f"同一媒体轨已并入任务 {task.id}"
+            self.store.save_task(other)
+            self.store.add_log(other.id, f"已并入任务 {task.id}", "INFO")
+
+    def _run_playlist(
+        self, task: MediaTask, target_dir: Path, work_dir: Path, keep: bool
+    ) -> PipelineOutcome:
+        if not task.segments:
+            raise PipelineError(
+                task.extra.get("enrich_error") or "该播放列表还没有解析出分片，请重新捕获"
+            )
+
+        exe = find_ffmpeg(self.settings.ffmpeg.path)
+        init = self._init_segment(task)
+        self._log(task, f"开始下载 {len(task.segments)} 个分片")
+
+        encrypted = self._uses_aes128(task.segments)
+        sequence_base = self._media_sequence(task)
+        if encrypted:
+            self._log(task, "分片使用 AES-128 加密，下载后自动解密")
+
+        with self._downloader(task) as downloader:
+            video = downloader.download_segments(
+                task.segments,
+                work_dir / "video",
+                init=init,
+                on_progress=self.on_progress,
+                decrypt=encrypted,
+                sequence_base=sequence_base,
+            )
+        if not video.ok:
+            preview = "；".join(video.errors[:3])
+            raise PipelineError(
+                f"{video.failed}/{len(task.segments)} 个分片下载失败：{preview}"
+                + _access_hint(video.statuses)
+            )
+        self._log(
+            task,
+            f"分片完成：新下载 {video.completed}，跳过 {video.skipped}，"
+            f"共 {human_size(video.bytes_written)}"
+            + (f"（解密 {video.decrypted}）" if video.decrypted else ""),
+        )
+
+        audio_plan = self._audio_plan(task)
+        audio_file: Path | None = None
+        if audio_plan is not None:
+            audio_init, audio_segments = audio_plan
+            self._set_status(task, TaskStatus.MERGING, "")
+            self._log(task, f"下载音轨 {len(audio_segments)} 个分片")
+            with self._downloader(task) as downloader:
+                audio = downloader.download_segments(
+                    audio_segments, work_dir / "audio", init=audio_init
+                )
+            if not audio.ok:
+                self._log(task, "音轨下载失败，将只保留视频轨道", "WARNING")
+            else:
+                audio_file = join_fragments(audio.files, work_dir, name="audio")
+
+        target = self._output_path(task, target_dir)
+        self._log(
+            task, f"合并中：拼接 {len(video.files)} 个分片，然后 -c copy 写入容器"
+        )
+        self._set_status(task, TaskStatus.MERGING, "")
+        if _needs_concat_demuxer(task.segments):
+            self._log(task, "片段存在时间戳重置，改用 concat 解复用器合并（较慢但正确）")
+            video_file = concat_demuxer(exe, video.files, work_dir / "video.ts")
+        else:
+            video_file = join_fragments(video.files, work_dir, name="video")
+
+        try:
+            output = self._write_output(exe, video_file, audio_file, target)
+        except PipelineError as exc:
+            if encrypted:
+                raise PipelineError(
+                    f"{exc}（分片已按 AES-128 解密，仍无法解析可能是密钥已过期，"
+                    "请重新捕获页面再用新任务下载）"
+                ) from exc
+            raise
+        self._verify(task, output)
+
+        if keep:
+            remaining_work: Path | None = work_dir
+        else:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            remaining_work = None
+        size = output.stat().st_size if output.exists() else 0
+        return PipelineOutcome(task, output, size, segments=video, work_dir=remaining_work)
+
+    def _write_output(self, exe: str, video: Path, audio: Path | None, target: Path) -> Path:
+        """Write the final container, falling back to MKV if MP4 rejects the codecs."""
+        extra = list(MERGE_EXTRA_ARGS)
+        timeout = MERGE_TIMEOUT
+        attempts = [target]
+        if target.suffix.lower() == ".mp4":
+            attempts.append(target.with_suffix(".mkv"))
+
+        last_error: Exception | None = None
+        for candidate in attempts:
+            try:
+                if audio is not None:
+                    return mux(exe, video, audio, candidate, extra_args=extra, timeout=timeout)
+                return remux(exe, video, candidate, extra_args=extra, timeout=timeout)
+            except FFmpegError as exc:
+                last_error = exc
+                logger.info("merge into %s failed: %s", candidate.name, exc)
+        raise PipelineError(f"合并失败：{last_error}")
+
+    def _guard_downloadable(self, task: MediaTask) -> None:
+        if task.extra.get("downloadable") is False or task.kind is MediaKind.BLOB:
+            raise PipelineError(
+                task.error or "该任务没有可直接下载的地址（blob/MSE 流）"
+            )
+        if not task.url.lower().startswith(("http://", "https://")):
+            raise PipelineError(f"不支持下载该地址：{task.url}")
+
+    def _downloader(self, task: MediaTask) -> Downloader:
+        from ..capture.proxy import resolve_download_proxy
+
+        return Downloader(
+            self.settings.download,
+            task.headers,
+            on_progress=self.on_progress,
+            proxy=resolve_download_proxy(self.settings),
+        )
+
+    def _output_path(self, task: MediaTask, target_dir: Path) -> Path:
+        base = task.title or str(task.extra.get("variant") or "") or task.id
+        stem = safe_filename(base, fallback=task.id)
+        suffix = ".mp4" if task.is_playlist else task.extension
+        candidate = target_dir / f"{stem}{suffix}"
+        if task.output_path and Path(task.output_path) == candidate:
+            return candidate
+        if candidate.exists():
+            candidate = target_dir / f"{stem}-{task.id}{suffix}"
+        return candidate
+
+    @staticmethod
+    def _init_segment(task: MediaTask) -> Segment | None:
+        init_url = task.extra.get("init_url")
+        return Segment(idx=-1, url=str(init_url)) if init_url else None
+
+    @staticmethod
+    def _uses_aes128(segments: list[Segment]) -> bool:
+        """True when segments carry an ``EXT-X-KEY`` AES-128 key (decryptable)."""
+        return any(segment.key_uri for segment in segments)
+
+    @staticmethod
+    def _media_sequence(task: MediaTask) -> int | None:
+        hls = task.extra.get("hls")
+        if isinstance(hls, dict):
+            value = hls.get("media_sequence")
+            if isinstance(value, int):
+                return value
+        return None
+
+    @staticmethod
+    def _audio_plan(task: MediaTask) -> tuple[Segment | None, list[Segment]] | None:
+        audio = task.extra.get("audio")
+        if not isinstance(audio, dict):
+            return None
+        urls = [str(url) for url in (audio.get("segments") or []) if url]
+        if not urls:
+            return None
+        init_url = audio.get("init_url")
+        init = Segment(idx=-1, url=str(init_url)) if init_url else None
+        return init, [Segment(idx=index, url=url) for index, url in enumerate(urls)]
+
+    def _set_status(self, task: MediaTask, status: TaskStatus, error: str) -> None:
+        task.status = status
+        task.error = error
+        self.store.update_status(task.id, status, error=error)
+
+    def _verify(self, task: MediaTask, path: Path) -> None:
+        if not path.exists() or path.stat().st_size == 0:
+            raise PipelineError(f"输出文件为空：{path}")
+        try:
+            exe = find_ffmpeg(self.settings.ffmpeg.path)
+            info = probe(exe, path)
+        except FFmpegError as exc:
+            self._log(task, f"跳过校验（{exc}）", "WARNING")
+            return
+        task.extra["media_info"] = {
+            "duration": info.duration,
+            "video_codec": info.video_codec,
+            "audio_codec": info.audio_codec,
+            "width": info.width,
+            "height": info.height,
+            "size": info.size,
+        }
+        if info.duration:
+            self._log(
+                task,
+                f"校验通过：{human_duration(info.duration)}"
+                + (f" · {info.width}x{info.height}" if info.width else "")
+                + ("" if info.has_audio else " · 无音轨"),
+            )
+
+    def _log(self, task: MediaTask, message: str, level: str = "INFO") -> None:
+        level_no = _LEVELS.get(level, logging.INFO)
+        if self.on_log is not None and level_no == logging.INFO:
+            # The caller renders INFO lines itself; avoid printing them twice.
+            level_no = logging.DEBUG
+        logger.log(level_no, "%s: %s", task.id, message)
+        try:
+            self.store.add_log(task.id, message, level)
+        except Exception:  # noqa: BLE001 - logging must never break a download
+            logger.debug("failed to persist log for %s", task.id, exc_info=True)
+        if self.on_log is not None:
+            with contextlib.suppress(Exception):
+                self.on_log(level, message)
