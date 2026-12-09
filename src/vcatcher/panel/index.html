@@ -1,0 +1,1551 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vcatcher · 视频捕手</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg:#f6f7f9; --card:#fff; --card-2:#f4f5f7; --fg:#14161a; --fg-2:#3c424d; --muted:#7a818d;
+    --line:#ebedf1; --line-2:#dde1e7; --accent:#2f6bff; --accent-soft:#eef3ff;
+    --ok:#0f8a4b; --warn:#96650a; --bad:#c2352f;
+    --shadow:0 1px 2px rgba(16,24,40,.04), 0 1px 3px rgba(16,24,40,.03);
+    --mono:ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#0e0f12; --card:#15171b; --card-2:#1a1d22; --fg:#e8eaee; --fg-2:#c3c8d0; --muted:#868d99;
+      --line:#24272d; --line-2:#2f333a; --accent:#6f9dff; --accent-soft:#1a2334;
+      --ok:#40cf92; --warn:#d9aa55; --bad:#ff7b72;
+      --shadow:0 1px 2px rgba(0,0,0,.35);
+    }
+  }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  html, body { height:100%; }
+  body {
+    margin:0; background:var(--bg); color:var(--fg);
+    font:13.5px/1.55 -apple-system, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .mono, .id { font-family:var(--mono); font-size:.94em; }
+  .muted { color:var(--muted); }
+  .small { font-size:12px; }
+  .grow { flex:1 1 auto; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+
+  /* ---------------------------------------------------------------- header */
+  header {
+    position:sticky; top:0; z-index:30; display:flex; align-items:center; gap:14px;
+    height:54px; padding:0 22px; border-bottom:1px solid var(--line);
+    background:color-mix(in srgb, var(--card) 86%, transparent); backdrop-filter:blur(10px);
+  }
+  .brand { display:flex; align-items:center; gap:9px; font-size:14px; font-weight:600; letter-spacing:.01em; }
+  .logo {
+    width:22px; height:22px; border-radius:7px; background:var(--accent); color:#fff;
+    display:grid; place-items:center; font-size:11px; font-weight:700; letter-spacing:0;
+  }
+  .brand .sub { font-family:var(--mono); font-size:11px; color:var(--muted); font-weight:400; }
+  nav { display:flex; gap:2px; padding:2px; border:1px solid var(--line); border-radius:9px; background:var(--card-2); }
+  nav button {
+    padding:4px 11px; border:0; border-radius:7px; background:transparent; color:var(--muted);
+    font-size:12.5px; font-weight:500;
+  }
+  nav button:hover:not(.active) { color:var(--fg); background:transparent; }
+  nav button.active { background:var(--card); color:var(--fg); box-shadow:var(--shadow); }
+  .status { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--muted); white-space:nowrap; }
+  .status .dot { width:6px; height:6px; border-radius:50%; background:var(--ok); }
+  .status.busy .dot { background:var(--accent); animation:pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity:.25; } }
+  #hostInfo {
+    max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    font-family:var(--mono); font-size:11px; color:var(--muted); padding:2px 7px;
+    border:1px solid var(--line); border-radius:6px; cursor:default;
+  }
+
+  /* ------------------------------------------------------------------ base */
+  main { max-width:1180px; margin:0 auto; padding:20px 22px 80px; }
+  section.panel { display:none; }
+  section.panel.active { display:flex; flex-direction:column; gap:14px; }
+  .card {
+    background:var(--card); border:1px solid var(--line); border-radius:10px;
+    box-shadow:var(--shadow); padding:15px 17px;
+  }
+  .card-head { display:flex; align-items:center; gap:9px; margin-bottom:13px; min-height:24px; }
+  .card-head h2 { margin:0; font-size:13px; font-weight:600; letter-spacing:.01em; color:var(--fg); }
+  .card-head .muted { font-size:12px; }
+
+  button {
+    font:inherit; font-size:12.5px; display:inline-flex; align-items:center; justify-content:center; gap:6px;
+    padding:6px 12px; border:1px solid var(--line-2); border-radius:7px; background:var(--card);
+    color:var(--fg); cursor:pointer; white-space:nowrap; transition:background .12s, border-color .12s, color .12s;
+  }
+  button:hover:not(:disabled) { background:var(--card-2); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.primary:hover:not(:disabled) { background:var(--accent); filter:brightness(1.07); }
+  @media (prefers-color-scheme: dark) {
+    button.primary { color:#0b1220; }
+    .switch .track::after { background:#eef1f6; }
+  }
+  button.ghost { border-color:transparent; background:transparent; color:var(--muted); }
+  button.ghost:hover:not(:disabled) { background:var(--card-2); color:var(--fg); }
+  button.danger { border-color:transparent; background:transparent; color:var(--bad); }
+  button.danger:hover:not(:disabled) { background:color-mix(in srgb, var(--bad) 10%, transparent); }
+  button.icon { width:28px; height:28px; padding:0; border-color:transparent; background:transparent; color:var(--muted); }
+  button.icon:hover:not(:disabled) { background:var(--card-2); color:var(--fg); }
+  button:disabled { opacity:.38; cursor:default; }
+  .ico { display:inline-flex; width:14px; height:14px; flex:0 0 auto; }
+  .ico svg { width:100%; height:100%; }
+
+  input, select, textarea {
+    font:inherit; font-size:13px; color:var(--fg); background:var(--card);
+    border:1px solid var(--line-2); border-radius:7px; padding:6px 10px; min-width:0;
+    transition:border-color .12s, box-shadow .12s;
+  }
+  input:hover, select:hover { border-color:color-mix(in srgb, var(--fg) 20%, var(--line-2)); }
+  input:focus, select:focus, textarea:focus {
+    outline:none; border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  input::placeholder { color:color-mix(in srgb, var(--muted) 75%, transparent); }
+
+  /* ------------------------------------------------------------------ form */
+  .form-row { display:flex; gap:11px; align-items:flex-end; flex-wrap:wrap; }
+  .form-row + .form-row { margin-top:12px; }
+  .field { display:flex; flex-direction:column; gap:5px; min-width:0; }
+  .field > span { font-size:11.5px; color:var(--muted); display:flex; align-items:center; gap:5px; }
+  .field.grow { flex:1 1 320px; }
+  .field.w-sm { flex:0 0 120px; }
+  .field.w-md { flex:0 0 156px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(215px, 1fr)); gap:12px 16px; }
+
+  .switch { display:inline-flex; align-items:center; gap:7px; font-size:12.5px; color:var(--fg-2); cursor:pointer; user-select:none; }
+  .switch input { position:absolute; width:0; height:0; opacity:0; }
+  .switch .track {
+    position:relative; width:30px; height:17px; border-radius:999px; background:var(--line-2);
+    transition:background .15s; flex:0 0 auto;
+  }
+  .switch .track::after {
+    content:""; position:absolute; top:2px; left:2px; width:13px; height:13px; border-radius:50%;
+    background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.2); transition:transform .15s;
+  }
+  .switch input:checked + .track { background:var(--accent); }
+  .switch input:checked + .track::after { transform:translateX(13px); }
+  .switch input:focus-visible + .track { box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+  .switch-row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  .switch-row .tip { margin-left:-7px; }
+
+  .help {
+    margin:12px 0 0; padding:10px 12px; border-radius:8px; background:var(--card-2);
+    font-size:12px; line-height:1.7; color:var(--muted);
+  }
+  .help b { color:var(--fg-2); font-weight:600; }
+  .note { margin:-2px 0 14px; font-size:12px; line-height:1.7; color:var(--muted); }
+  .note b { color:var(--fg-2); font-weight:600; }
+
+  /* hover help */
+  .tip {
+    position:relative; display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto;
+    width:13px; height:13px; border-radius:50%; border:1px solid var(--line-2); color:var(--muted);
+    font-size:9px; font-style:normal; line-height:1; cursor:help; user-select:none;
+  }
+  .tip:hover, .tip:focus-visible { border-color:var(--accent); color:var(--accent); outline:none; }
+  #tipLayer {
+    position:fixed; left:0; top:0; z-index:90; max-width:300px; padding:8px 10px; border-radius:8px;
+    background:var(--fg); color:var(--bg); font-size:12px; line-height:1.6;
+    box-shadow:0 12px 30px rgba(0,0,0,.2); opacity:0; visibility:hidden;
+    transition:opacity .12s; pointer-events:none;
+  }
+  #tipLayer.show { opacity:1; visibility:visible; }
+  .tip-key { font-family:var(--mono); font-size:11px; opacity:.65; margin-bottom:3px; }
+
+  /* ---------------------------------------------------------------- session */
+  .pill {
+    display:inline-flex; align-items:center; gap:6px; padding:2px 9px; border-radius:999px;
+    font-size:11.5px; border:1px solid var(--line-2); color:var(--muted); background:var(--card);
+  }
+  .pill::before { content:""; width:5px; height:5px; border-radius:50%; background:currentColor; }
+  .pill.run { color:var(--accent); border-color:color-mix(in srgb, var(--accent) 40%, var(--line)); background:var(--accent-soft); }
+  .pill.done { color:var(--muted); }
+  .pill.fail { color:var(--bad); border-color:color-mix(in srgb, var(--bad) 35%, var(--line)); }
+  #captureMeta {
+    font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    max-width:44ch; text-align:right;
+  }
+  pre.stream, pre.logs {
+    margin:0; max-height:260px; overflow:auto; padding:11px 13px; border-radius:8px;
+    background:var(--card-2); color:var(--fg-2); font:12px/1.65 var(--mono); white-space:pre-wrap;
+    word-break:break-word;
+  }
+  pre.stream { margin-top:12px; }
+  pre.logs { max-height:340px; }
+
+  /* ------------------------------------------------------------------ list */
+  .list-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
+  .list-head h2 { margin:0; font-size:13px; font-weight:600; }
+  .list-head #taskSummary { font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #search { width:190px; }
+  #statusFilter { padding-right:6px; }
+
+  .selbar {
+    display:none; align-items:center; gap:10px; margin-bottom:10px; padding:6px 10px 6px 13px;
+    border:1px solid color-mix(in srgb, var(--accent) 28%, var(--line)); border-radius:8px;
+    background:var(--accent-soft); font-size:12.5px; color:var(--fg-2);
+  }
+  .selbar.on { display:flex; }
+
+  .table-wrap { border:1px solid var(--line); border-radius:9px; overflow:auto; background:var(--card); }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { padding:8px 12px; text-align:left; vertical-align:middle; border-bottom:1px solid var(--line); }
+  thead th {
+    font-size:11px; font-weight:600; letter-spacing:.02em; color:var(--muted);
+    background:var(--card-2); white-space:nowrap;
+  }
+  tbody tr:last-child td { border-bottom:0; }
+  tbody tr:hover td { background:color-mix(in srgb, var(--accent) 4%, transparent); }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  th.sortable { cursor:pointer; user-select:none; }
+  th.sortable:hover, th.sortable.sorted { color:var(--accent); }
+  th.sortable .arrow { font-size:9px; margin-left:3px; }
+  th.sel, td.sel { width:36px; padding-right:0; }
+  th.sel input, td.sel input { cursor:pointer; margin:0; }
+  td.id { color:var(--muted); white-space:nowrap; }
+  td.col-title { width:100%; max-width:0; }
+  .title {
+    display:block; width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    cursor:pointer; color:var(--fg);
+  }
+  .title:hover { color:var(--accent); text-decoration:underline; text-decoration-thickness:1px; text-underline-offset:2px; }
+  .st { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); white-space:nowrap; }
+  td.status { white-space:nowrap; }
+  .st::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; flex:0 0 auto; }
+  .st-ready, .st-downloading, .st-merging, .st-discovered { color:var(--accent); }
+  .st-completed { color:var(--ok); }
+  .st-failed { color:var(--bad); }
+  .st-skipped { color:var(--muted); }
+  .chip {
+    display:inline-block; margin-left:5px; padding:0 5px; border-radius:4px; border:1px solid var(--line-2);
+    font-family:var(--mono); font-size:10px; line-height:1.6; color:var(--muted);
+  }
+  .chip.warn { color:var(--warn); border-color:color-mix(in srgb, var(--warn) 35%, var(--line)); }
+  .row-actions { display:flex; align-items:center; gap:1px; justify-content:flex-end; }
+  th.actions, td.actions { width:176px; }
+  .btn-dl { padding:3px 8px 3px 6px; font-size:12px; }
+  .progress { height:4px; width:92px; border-radius:2px; background:var(--line-2); overflow:hidden; }
+  .progress > i { display:block; height:100%; background:var(--accent); width:0; transition:width .3s; }
+  .job-text { font-size:11px; color:var(--muted); margin-top:3px; }
+  .empty { padding:44px 12px; text-align:center; color:var(--muted); font-size:12.5px; }
+  .list-foot { display:flex; gap:8px; align-items:center; margin-top:10px; font-size:11.5px; color:var(--muted); }
+  .list-foot .mono { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  details.more { margin-top:12px; }
+  details.more > summary {
+    cursor:pointer; font-size:12px; color:var(--muted); list-style:none; display:flex; align-items:center; gap:7px;
+    padding:5px 2px; user-select:none;
+  }
+  details.more > summary::-webkit-details-marker { display:none; }
+  details.more > summary::before {
+    content:"›"; display:inline-block; transition:transform .15s; font-size:14px; line-height:1; margin-top:-1px;
+  }
+  details.more[open] > summary::before { transform:rotate(90deg); }
+  details.more > summary:hover { color:var(--fg); }
+  details.more > summary button { margin-left:auto; padding:2px 9px; font-size:11.5px; border-radius:6px; }
+  details.more .table-wrap { margin-top:8px; }
+
+  .kv { display:grid; grid-template-columns:96px 1fr; gap:7px 16px; margin:0; font-size:12.5px; }
+  .kv dt { color:var(--muted); }
+  .kv dd { margin:0; word-break:break-all; }
+  .kv dd.mono { font-size:12px; }
+  #doctorTable table { table-layout:fixed; }
+
+  /* --------------------------------------------------------------- dialogs */
+  dialog {
+    padding:0; width:min(440px, 92vw); border:1px solid var(--line); border-radius:12px;
+    background:var(--card); color:var(--fg); box-shadow:0 24px 60px rgba(9,10,12,.28); overflow:visible;
+  }
+  dialog::backdrop { background:rgba(9,10,12,.4); backdrop-filter:blur(2px); }
+  dialog form { padding:17px 19px 15px; }
+  dialog h3 { margin:0 0 4px; font-size:14px; font-weight:600; }
+  dialog .dl-sub { margin:0 0 14px; font-size:11.5px; color:var(--muted); }
+  dialog .actions { display:flex; justify-content:flex-end; gap:8px; margin-top:17px; }
+
+  #toast {
+    position:fixed; left:50%; bottom:26px; z-index:70; transform:translate(-50%, 8px);
+    padding:9px 16px; border-radius:999px; background:var(--fg); color:var(--bg);
+    font-size:12.5px; box-shadow:0 12px 32px rgba(0,0,0,.24); max-width:min(560px, 90vw);
+    opacity:0; transition:opacity .18s, transform .18s; pointer-events:none;
+  }
+  #toast.show { opacity:1; transform:translate(-50%, 0); }
+
+  .group { padding:14px 0; border-top:1px solid var(--line); }
+  .group:first-child { border-top:0; padding-top:0; }
+  .group:last-child { padding-bottom:0; }
+  .group h3 { margin:0 0 11px; font-size:11.5px; font-weight:600; letter-spacing:.03em; color:var(--muted); }
+  .group .field > span { font-family:var(--mono); font-size:11px; flex-wrap:wrap; min-width:0; }
+
+  @media (max-width:720px) {
+    header { gap:10px; padding:0 14px; }
+    .brand .sub, #hostInfo { display:none; }
+    main { padding:14px 14px 64px; }
+    .field.w-sm, .field.w-md { flex:1 1 130px; }
+    #search { width:100%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">V</span>视频捕手 <span class="sub">vcatcher</span></div>
+  <nav>
+    <button data-tab="tasks" class="active">任务</button>
+    <button data-tab="config">设置</button>
+  </nav>
+  <span class="grow"></span>
+  <span id="hostInfo">本机</span>
+  <span class="status" id="statusBox"><i class="dot"></i><span id="globalStatus">连接中…</span></span>
+</header>
+
+<main>
+  <!-- ============================ 任务 ============================ -->
+  <section class="panel active" id="tab-tasks">
+    <div class="card">
+      <div class="card-head">
+        <h2>新建捕获</h2>
+        <span class="pill" id="capturePill">未开始</span>
+        <span class="grow"></span>
+        <span id="captureMeta">还没有会话</span>
+        <button id="captureHelp" class="ghost">使用说明</button>
+      </div>
+      <div class="form-row">
+        <label class="field grow"><span>网页 URL<i class="tip" tabindex="0" data-tip="起始页面。打开后可以自己登录、跳转，受控浏览器里的操作都算数，日常浏览器的数据不受影响。">?</i></span>
+          <input id="captureUrl" placeholder="https://example.com/watch" autocomplete="off"></label>
+        <label class="field w-sm"><span>监听时长（秒）<i class="tip rtl" tabindex="0" data-tip="从「开始识别」起算，到时自动停止。留空用配置 capture.listen_seconds（默认 3600 秒）。">?</i></span>
+          <input id="captureSeconds" type="number" min="5" step="5" placeholder="3600"></label>
+        <label class="field w-md"><span>浏览器通道<i class="tip rtl" tabindex="0" data-tip="chromium＝Playwright 自带；msedge / chrome＝用系统浏览器，自带 H.264/AAC 解码，更不容易被风控识别。">?</i></span>
+          <select id="captureChannel">
+            <option value="">按配置</option>
+            <option value="chromium">chromium（自带）</option>
+            <option value="chrome">chrome（系统）</option>
+            <option value="msedge">msedge（系统）</option>
+          </select></label>
+      </div>
+      <div class="form-row">
+        <div class="switch-row">
+          <label class="switch"><input id="captureHeadless" type="checkbox"><i class="track"></i>无头模式</label>
+          <i class="tip" tabindex="0" data-tip="不显示窗口、后台运行。部分站点会识别无头浏览器；需要登录或过验证码时建议关闭。">?</i>
+          <label class="switch"><input id="captureProxy" type="checkbox" checked><i class="track"></i>mitmproxy 抓包</label>
+          <i class="tip" tabindex="0" data-tip="浏览器走本机 mitmproxy → 上游代理（Clash）。能抓到 CDP 看不到的请求；没有 Clash 时自动直连。">?</i>
+          <label class="switch"><input id="captureAuto" type="checkbox"><i class="track"></i>识别后自动下载</label>
+          <i class="tip" id="captureAutoTip" tabindex="0" data-tip="时长 ≥ 60 秒或大小 ≥ 3 MiB 的媒体会自动下载（可在设置里改阈值）；更小的折叠在列表底部，可手动下载。DRM 与直播流不会自动下载。">?</i>
+        </div>
+        <span class="grow"></span>
+        <button id="openBrowser" title="只启动受控浏览器，不记录任何请求">打开浏览器</button>
+        <button id="startCapture" class="primary" title="浏览器已打开时只开始识别；否则先打开浏览器再立刻识别">开始捕获</button>
+        <button id="stopCapture" class="ghost" disabled title="结束会话并关闭浏览器；正在进行的自动下载会先跑完">停止</button>
+      </div>
+      <p class="help" id="captureHelpText" hidden>
+        <b>打开浏览器</b>只启动受控浏览器，不记录任何请求——适合先登录、找页面。
+        准备好后在同一个会话里点<b>开始捕获</b>才开始识别；直接点「开始捕获」则会先打开浏览器再立刻识别。
+        结束用<b>停止</b>或直接关掉浏览器窗口。
+      </p>
+      <pre class="stream" id="captureLog" hidden></pre>
+    </div>
+
+    <div class="card">
+      <div class="list-head">
+        <h2>任务</h2>
+        <span id="taskSummary">加载中…</span>
+        <span class="grow"></span>
+        <input id="search" type="search" placeholder="搜索 ID / 标题 / 地址" autocomplete="off"
+               title="按任务 ID、标题、媒体地址或页面地址做模糊搜索（按 / 聚焦）">
+        <select id="kindFilter" title="只看某种媒体类型；与搜索框、状态筛选叠加生效">
+          <option value="">全部类型</option>
+          <option value="hls">hls</option>
+          <option value="dash">dash</option>
+          <option value="mp4">mp4</option>
+          <option value="webm">webm</option>
+          <option value="flv">flv</option>
+          <option value="ts">ts</option>
+          <option value="audio">audio</option>
+          <option value="other">other</option>
+        </select>
+        <select id="statusFilter" title="只看某种状态的任务；与搜索框叠加生效">
+          <option value="">全部状态</option>
+          <option value="discovered">discovered</option>
+          <option value="ready">ready</option>
+          <option value="downloading">downloading</option>
+          <option value="merging">merging</option>
+          <option value="completed">completed</option>
+          <option value="failed">failed</option>
+          <option value="skipped">skipped</option>
+        </select>
+        <button id="downloadPending" title="把所有 ready / discovered / 失败的任务排队下载（已完成的会跳过）">下载待下载</button>
+        <button id="refreshTasks" class="icon" title="立即刷新（平时每 2.5 秒自动刷新）" aria-label="刷新任务列表"></button>
+        <button id="openOutputDir" class="icon" title="在文件管理器里打开成品输出目录" aria-label="打开输出目录"></button>
+      </div>
+
+      <div class="selbar" id="selBar">
+        <span id="selCount">已选 0 项</span>
+        <span class="grow"></span>
+        <button id="deleteSelected" class="danger" disabled title="删除选中的任务记录；已下载的文件不会删除">删除选中</button>
+        <button id="clearSelection" class="ghost">取消选择</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th class="sel"><input id="selectAll" type="checkbox" title="全选 / 取消全选当前列出的任务" aria-label="全选当前列出的任务"></th>
+              <th class="sortable" data-sort="id" title="按 ID 排序">ID<span class="arrow"></span></th>
+              <th class="sortable" data-sort="kind" title="按类型排序">类型<span class="arrow"></span></th>
+              <th class="sortable" data-sort="status" title="按状态排序">状态<span class="arrow"></span></th>
+              <th class="sortable" data-sort="title" title="按标题排序">标题 / 地址<span class="arrow"></span></th>
+              <th class="num sortable" data-sort="size" title="按文件大小排序">大小<span class="arrow"></span></th>
+              <th class="num sortable" data-sort="segments" title="按分片数排序">分片<span class="arrow"></span></th>
+              <th class="num sortable" data-sort="duration" title="按时长排序">时长<span class="arrow"></span></th>
+              <th class="actions"></th>
+            </tr>
+          </thead>
+          <tbody id="rows"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="list-foot">
+        <span>输出目录</span>
+        <span class="mono" id="outputDir">-</span>
+      </div>
+
+      <details id="ignoredGroup" class="more" style="display:none">
+        <summary id="ignoredSummary">
+          <span id="ignoredText">已折叠的小视频</span>
+          <button id="clearIgnored" class="ghost" type="button"
+            title="删除所有折叠任务记录；已下载的文件不会被删除">清空折叠</button>
+        </summary>
+        <div class="table-wrap scroll">
+          <table>
+            <thead>
+              <tr>
+                <th class="sel"></th><th>ID</th><th>类型</th><th>状态</th><th>标题 / 地址</th>
+                <th class="num">大小</th><th class="num">分片</th><th class="num">时长</th><th class="actions"></th>
+              </tr>
+            </thead>
+            <tbody id="ignoredRows"></tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+
+    <div class="card" id="detail" hidden>
+      <div class="card-head">
+        <h2 id="detailTitle">任务详情</h2>
+        <span class="grow"></span>
+        <button id="closeDetail" class="icon" title="关闭" aria-label="关闭详情"></button>
+      </div>
+      <dl class="kv" id="detailBody"></dl>
+      <pre class="logs" id="detailLogs" style="margin-top:14px"></pre>
+    </div>
+  </section>
+
+  <!-- ================================ 设置 ================================ -->
+  <section class="panel" id="tab-config">
+    <div class="card">
+      <div class="card-head">
+        <h2>配置项</h2>
+        <span class="grow"></span>
+        <span class="muted small" id="configState"></span>
+        <button id="reloadConfig" class="ghost">重新加载</button>
+        <button id="saveConfig" class="primary">保存</button>
+      </div>
+      <p class="note">
+        修改后立即写入配置文件；<b>capture.*</b> 在下次捕获时生效，<b>panel.*</b> 需重启面板。手改过
+        <span class="mono">config.toml</span> 后点<b>重新加载</b>重读磁盘。悬停每个配置项右侧的
+        <b>?</b> 看说明。
+      </p>
+      <div id="configGroups"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>清理工作目录</h2></div>
+      <p class="note">
+        分片保存在 <span id="workRoot" class="mono">-</span>。默认只清理「任务已不在数据库」的孤儿目录
+        （重新捕获会因为签名变化产生新任务，旧目录再也不会被用到）。
+      </p>
+      <div class="switch-row">
+        <label class="switch"><input id="cleanFailed" type="checkbox"><i class="track"></i>含失败/跳过的任务</label>
+        <i class="tip" tabindex="0" data-tip="失败/跳过任务留下的分片。签名还有效时它们可以续传，所以默认保留。">?</i>
+        <label class="switch"><input id="cleanCompleted" type="checkbox"><i class="track"></i>含已完成任务的分片</label>
+        <i class="tip" tabindex="0" data-tip="已完成任务在 general.keep_segments=true 时会把分片留在 work/ 里，一般不再需要。">?</i>
+        <label class="switch"><input id="cleanAll" type="checkbox"><i class="track"></i>全部（除正在下载）</label>
+        <i class="tip" tabindex="0" data-tip="清理 work/ 下除「正在下载」之外的所有目录，包括还没开始下载的任务。">?</i>
+        <span class="grow"></span>
+        <button id="cleanPreview" title="只计算可以删什么，不动磁盘">预览</button>
+        <button id="cleanApply" class="primary" disabled title="按上面的勾选真正删除目录">执行清理</button>
+      </div>
+      <p class="muted small" id="cleanSummary" style="margin:14px 0 0">尚未预览。</p>
+      <div class="table-wrap" style="margin-top:10px; display:none" id="cleanTable">
+        <table>
+          <thead><tr><th>任务</th><th class="num">大小</th><th>原因</th></tr></thead>
+          <tbody id="cleanRows"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>环境自检</h2>
+        <span class="grow"></span>
+        <span class="muted small" id="doctorSummary"></span>
+        <button id="runDoctor" class="primary" title="检查 Python、ffmpeg、Playwright、mitmdump、上游代理、目录与任务库">运行自检</button>
+      </div>
+      <p class="note">检查 Python、ffmpeg、Playwright、mitmdump、上游代理、目录与任务库，出问题先看这里。</p>
+      <div class="table-wrap" style="display:none" id="doctorTable">
+        <table>
+          <thead><tr><th style="width:170px">项目</th><th style="width:80px">结果</th><th>详情</th></tr></thead>
+          <tbody id="doctorRows"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>路径</h2></div>
+      <dl class="kv" id="configPaths"></dl>
+      <p class="muted small" style="margin:12px 0 0">配置文件 <span id="configFile" class="mono">-</span></p>
+    </div>
+  </section>
+</main>
+
+<dialog id="downloadDialog">
+  <form method="dialog">
+    <h3>下载任务</h3>
+    <p class="dl-sub"><span id="dlTaskId" class="mono"></span></p>
+    <label class="field"><span>输出目录（留空用配置值）<i class="tip rtl" tabindex="0" data-tip="只影响这一次下载；留空用 general.output_dir（默认 ./downloads）。">?</i></span>
+      <input id="dlOutput" placeholder="默认 ./downloads"></label>
+    <div class="switch-row" style="margin-top:14px">
+      <label class="switch"><input id="dlForce" type="checkbox"><i class="track"></i>重新下载</label>
+      <i class="tip" tabindex="0" data-tip="忽略已完成状态，并先删掉 work/ 里这个任务的分片，从头开始。">?</i>
+      <label class="switch"><input id="dlKeep" type="checkbox" checked><i class="track"></i>合并后保留分片</label>
+      <i class="tip rtl" tabindex="0" data-tip="保留 work/<任务ID>/ 里的分片（方便排查或重试）；关掉可省磁盘。">?</i>
+    </div>
+    <div class="actions">
+      <button value="cancel">取消</button>
+      <button value="ok" id="dlConfirm" class="primary">开始下载</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast"></div>
+
+<script>
+const TOKEN = "__VCATCHER_TOKEN__";
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+/* ------------------------------------------------------------------ utils */
+function humanSize(bytes) {
+  if (bytes === null || bytes === undefined) return "-";
+  let v = bytes;
+  for (const unit of ["B", "KiB", "MiB", "GiB", "TiB"]) {
+    if (v < 1024 || unit === "TiB") return unit === "B" ? v + " B" : v.toFixed(1) + " " + unit;
+    v /= 1024;
+  }
+  return v.toFixed(1) + " TiB";
+}
+
+function humanDuration(seconds) {
+  if (!seconds) return "-";
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+  return h ? h + ":" + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0")
+           : m + ":" + String(s).padStart(2, "0");
+}
+
+function humanElapsed(seconds) {
+  const total = Math.max(0, Math.round(seconds || 0));
+  const m = Math.floor(total / 60), s = total % 60;
+  return m ? m + " 分 " + s + " 秒" : s + " 秒";
+}
+
+function el(tag, props, children) {
+  const node = document.createElement(tag);
+  if (props) Object.assign(node, props);
+  for (const child of children || []) node.append(child);
+  return node;
+}
+
+const ICON_PATHS = {
+  download: '<path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/>',
+  info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8.2v.2"/>',
+  folder: '<path d="M3 8.5A2 2 0 0 1 5 6.5h4l1.8 2H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  open: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  trash: '<path d="M4 7h16M10 7V5h4v2"/><path d="M6.5 7 7.6 19.1A1 1 0 0 0 8.6 20h6.8a1 1 0 0 0 1-.9L17.5 7"/>',
+  refresh: '<path d="M20 11a8 8 0 1 0-2.3 6.1"/><path d="M20 5v6h-6"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+};
+
+function icon(name) {
+  const span = el("span", { className: "ico" });
+  span.innerHTML =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" ' +
+    'stroke-linecap="round" stroke-linejoin="round">' + (ICON_PATHS[name] || "") + "</svg>";
+  return span;
+}
+
+function iconButton(name, label, className) {
+  const button = el("button", { className: "icon" + (className ? " " + className : ""), title: label });
+  button.setAttribute("aria-label", label);
+  button.append(icon(name));
+  return button;
+}
+
+/* hover help: <i class="tip" data-tip="…">?</i> */
+function tipBadge(text, rtl, key) {
+  const badge = el("i", { className: rtl ? "tip rtl" : "tip", textContent: "?" });
+  badge.dataset.tip = text;
+  if (key) badge.dataset.key = key;
+  badge.tabIndex = 0;
+  return badge;
+}
+
+function toast(message) {
+  const box = $("#toast");
+  box.textContent = message;
+  box.classList.add("show");
+  clearTimeout(box._timer);
+  box._timer = setTimeout(() => box.classList.remove("show"), 3200);
+}
+
+// A help badge inside a <label> must not toggle the checkbox it explains.
+document.addEventListener("click", (event) => {
+  const target = event.target;
+  if (target instanceof Element && target.closest(".tip")) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
+
+/* tooltips live in a fixed layer so they never get clipped or widen the page */
+const tipLayer = el("div", { id: "tipLayer" });
+document.body.append(tipLayer);
+
+function showTip(badge) {
+  const text = badge.dataset.tip;
+  if (!text) return;
+  tipLayer.replaceChildren();
+  if (badge.dataset.key) {
+    tipLayer.append(el("div", { className: "tip-key", textContent: badge.dataset.key }));
+  }
+  tipLayer.append(el("div", { textContent: text }));
+  tipLayer.classList.add("show");
+  const anchor = badge.getBoundingClientRect();
+  const box = tipLayer.getBoundingClientRect();
+  const margin = 8;
+  tipLayer.style.left =
+    Math.max(margin, Math.min(anchor.left - 6, window.innerWidth - box.width - margin)) + "px";
+  let top = anchor.bottom + 7;
+  if (top + box.height > window.innerHeight - margin) top = anchor.top - box.height - 7;
+  tipLayer.style.top = Math.max(margin, top) + "px";
+}
+
+function hideTip() {
+  tipLayer.classList.remove("show");
+}
+
+document.addEventListener("mouseover", (event) => {
+  const badge = event.target instanceof Element ? event.target.closest(".tip") : null;
+  if (badge) showTip(badge);
+});
+document.addEventListener("mouseout", (event) => {
+  if (event.target instanceof Element && event.target.closest(".tip")) hideTip();
+});
+document.addEventListener("focusin", (event) => {
+  const badge = event.target instanceof Element ? event.target.closest(".tip") : null;
+  if (badge) showTip(badge);
+});
+document.addEventListener("focusout", hideTip);
+window.addEventListener("scroll", hideTip, true);
+
+async function api(path, options) {
+  const opts = Object.assign({}, options || {});
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== "GET") headers["X-Vcatcher-Token"] = TOKEN;
+  if (opts.json !== undefined) {
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(opts.json);
+    delete opts.json;
+  }
+  const response = await fetch(path, Object.assign(opts, { headers }));
+  if (!response.ok) {
+    let detail = response.status + " " + response.statusText;
+    try { detail = (await response.json()).detail || detail; } catch (e) {}
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+/* ------------------------------------------------------------------ tabs */
+const TABS = ["tasks", "config"];
+
+function showTab(name) {
+  if (!TABS.includes(name)) return;
+  for (const button of $$("nav button")) button.classList.toggle("active", button.dataset.tab === name);
+  for (const panel of $$("section.panel")) panel.classList.toggle("active", panel.id === "tab-" + name);
+  const hash = name === "tasks" ? "" : "#" + name;
+  if (location.hash !== hash) {
+    history.replaceState(null, "", hash || location.pathname);
+  }
+  if (name === "config") {
+    if (!configLoaded) loadConfig();
+    loadCleanPreview();
+  }
+}
+for (const button of $$("nav button")) {
+  button.addEventListener("click", () => showTab(button.dataset.tab));
+}
+window.addEventListener("hashchange", () => showTab(location.hash.replace("#", "")));
+
+/* ----------------------------------------------------------------- tasks */
+let tasks = [];
+let currentDetail = null;
+let lastTasksSignature = "";
+let lastDetailSignature = "";
+const selected = new Set();
+let sortKey = "";
+let sortDir = 1;  // 1 = ascending, -1 = descending
+const NUMERIC_SORTS = new Set(["size", "segments", "duration"]);
+const SORT_LABELS = {
+  id: "ID", kind: "类型", status: "状态", title: "标题",
+  size: "大小", segments: "分片", duration: "时长",
+};
+
+function sortTasks(list) {
+  if (!sortKey) return list;
+  const value = (task) => {
+    switch (sortKey) {
+      case "size": return task.size_bytes;
+      case "segments": return task.segments;
+      case "duration": return task.duration;
+      default: return task[sortKey];
+    }
+  };
+  return list.slice().sort((left, right) => {
+    const a = value(left);
+    const b = value(right);
+    const aMissing = a === null || a === undefined || a === "";
+    const bMissing = b === null || b === undefined || b === "";
+    // Unknown values always sink to the bottom, whatever the direction.
+    if (aMissing && bMissing) return left.id.localeCompare(right.id);
+    if (aMissing) return 1;
+    if (bMissing) return -1;
+    let cmp;
+    if (typeof a === "number" && typeof b === "number") cmp = a - b;
+    else cmp = String(a).localeCompare(String(b), "zh-CN", { numeric: true });
+    if (cmp === 0) cmp = left.id.localeCompare(right.id);
+    return cmp * sortDir;
+  });
+}
+
+function updateSortUi() {
+  for (const th of $$("th[data-sort]")) {
+    const active = th.dataset.sort === sortKey;
+    th.classList.toggle("sorted", active);
+    const arrow = th.querySelector(".arrow");
+    if (arrow) arrow.textContent = active ? (sortDir === 1 ? "▲" : "▼") : "";
+  }
+}
+
+for (const th of $$("th[data-sort]")) {
+  th.addEventListener("click", () => {
+    const key = th.dataset.sort;
+    if (sortKey !== key) {
+      sortKey = key;
+      // Numbers are most useful biggest-first; text reads better A→Z.
+      sortDir = NUMERIC_SORTS.has(key) ? -1 : 1;
+    } else if (sortDir === (NUMERIC_SORTS.has(key) ? -1 : 1)) {
+      sortDir *= -1;
+    } else {
+      sortKey = "";
+      sortDir = 1;
+    }
+    updateSortUi();
+    renderTasks();
+    renderSummary();
+  });
+}
+
+function sortSummary() {
+  if (!sortKey) return "";
+  return " · 按" + (SORT_LABELS[sortKey] || sortKey) + (sortDir === 1 ? "升序" : "降序");
+}
+
+let countsText = "";
+
+function renderSummary() {
+  const filtering = Boolean(
+    $("#search").value.trim() || $("#statusFilter").value || $("#kindFilter").value
+  );
+  const shown = visibleTasks();
+  const big = shown.filter(qualifies).length;
+  const small = shown.length - big;
+  const parts = [
+    filtering
+      ? "筛选出 " + shown.length + " / " + tasks.length
+      : tasks.length ? "共 " + tasks.length + " 个任务" : "暂无任务",
+  ];
+  if (small) parts.push("折叠 " + small + " 个");
+  // Status counts describe the whole database, so they only make sense unfiltered.
+  if (!filtering && countsText) parts.push(countsText);
+  $("#taskSummary").textContent = parts.join(" · ") + sortSummary();
+}
+
+function updateSelectionUi() {
+  const ids = visibleTasks().filter(qualifies).map((task) => task.id);
+  const picked = ids.filter((id) => selected.has(id));
+  $("#selBar").classList.toggle("on", selected.size > 0);
+  $("#selCount").textContent = "已选 " + selected.size + " 项";
+  $("#deleteSelected").disabled = selected.size === 0;
+  const all = $("#selectAll");
+  all.checked = ids.length > 0 && picked.length === ids.length;
+  all.indeterminate = picked.length > 0 && picked.length < ids.length;
+}
+
+function jobCell(task) {
+  const job = task.job;
+  if (!job) return null;
+  const wrap = el("div");
+  if (job.status === "running") {
+    const segTotal = job.total || 0;
+    const done = job.completed || 0;
+    // Direct downloads may only report bytes; the task knows the full size.
+    const byteTotal = job.bytes_total || task.size_bytes || 0;
+    let pct = 0;
+    if (segTotal) pct = Math.min(100, (done / segTotal) * 100);
+    else if (byteTotal) pct = Math.min(100, (job.bytes_done / byteTotal) * 100);
+    const bar = el("div", { className: "progress" }, [el("i")]);
+    bar.firstChild.style.width = pct + "%";
+    let text = job.message || "下载中";
+    if (segTotal) text = done + "/" + segTotal + " · " + pct.toFixed(0) + "%";
+    else if (byteTotal) text = pct.toFixed(0) + "%";
+    const label = el("div", { className: "job-text", textContent: text });
+    if (job.message) label.title = job.message;
+    wrap.append(bar, label);
+  } else if (job.status === "failed") {
+    const text = el("span", { className: "job-text bad", textContent: "下载失败" });
+    if (job.message) text.title = job.message;
+    wrap.append(text);
+  }
+  return wrap;
+}
+
+let thresholds = { min_seconds: 60, min_size_mb: 3 };
+let ignoredTasks = [];
+
+function qualifies(task) {
+  const duration = task.duration || 0;
+  const size = task.size_bytes || 0;
+  return duration >= thresholds.min_seconds || size >= thresholds.min_size_mb * 1024 * 1024;
+}
+
+function visibleTasks() {
+  const query = $("#search").value.trim().toLowerCase();
+  const status = $("#statusFilter").value;
+  const kind = $("#kindFilter").value;
+  const filtered = tasks.filter((task) => {
+    if (status && task.status !== status) return false;
+    if (kind && task.kind !== kind) return false;
+    if (!query) return true;
+    return (task.id + " " + task.title + " " + task.url + " " + task.page_url).toLowerCase().includes(query);
+  });
+  return sortTasks(filtered);
+}
+
+function taskRow(task) {
+  const label = el("span", { className: "title", textContent: task.title || task.url });
+  label.title = task.title || task.url;
+  label.addEventListener("click", () => showDetail(task.id));
+
+  const statusCell = el("td", { className: "status" });
+  statusCell.append(el("span", { className: "st st-" + task.status, textContent: task.status }));
+  if (task.drm) statusCell.append(el("span", { className: "chip warn", textContent: "DRM" }));
+  if (task.mse) statusCell.append(el("span", { className: "chip", textContent: "MSE" }));
+  const job = jobCell(task);
+  if (job) statusCell.append(job);
+
+  const running = Boolean(task.job && task.job.status === "running");
+  // A capture session can download in the background without a panel job, so
+  // the task status is the only signal that the files are already in use.
+  const busy = running || task.status === "downloading" || task.status === "merging";
+  const actions = el("div", { className: "row-actions" });
+
+  const downloadBtn = el("button", { className: "btn-dl", title: "选择输出目录 / 是否重新下载，然后开始下载并合并" });
+  downloadBtn.append(icon("download"), el("span", { textContent: "下载" }));
+  downloadBtn.disabled = !task.downloadable || busy;
+  downloadBtn.addEventListener("click", () => openDownloadDialog(task));
+
+  const detailBtn = iconButton("info", "查看完整字段与任务日志");
+  detailBtn.addEventListener("click", () => showDetail(task.id));
+
+  const openBtn = iconButton("open", "用系统默认程序打开已合并好的成品");
+  openBtn.disabled = !task.output_path || task.status !== "completed";
+  openBtn.addEventListener("click", async () => {
+    try {
+      const data = await api("/api/tasks/" + task.id + "/open", { method: "POST" });
+      toast("已用默认程序打开 " + data.opened);
+    } catch (err) { toast(err.message); }
+  });
+
+  const folderBtn = iconButton("folder", "在文件管理器里定位这个任务的文件");
+  folderBtn.disabled = !task.output_path && task.status !== "completed";
+  folderBtn.addEventListener("click", async () => {
+    try {
+      const data = await api("/api/tasks/" + task.id + "/reveal", { method: "POST" });
+      toast(data.revealed === data.folder
+        ? "已打开目录 " + data.folder
+        : "已在文件夹中选中 " + data.revealed);
+    } catch (err) { toast(err.message); }
+  });
+
+  const deleteBtn = iconButton("trash", "只删除任务记录，已下载的文件不会被删除", "danger");
+  deleteBtn.disabled = busy;
+  deleteBtn.addEventListener("click", async () => {
+    if (!confirm("删除任务 " + task.id + "？本地已下载的文件不会被删除。")) return;
+    try {
+      await api("/api/tasks/" + task.id, { method: "DELETE" });
+      toast("已删除任务记录");
+      selected.delete(task.id);
+      if (currentDetail === task.id) hideDetail();
+      refreshTasks(true);
+    } catch (err) { toast(err.message); }
+  });
+
+  actions.append(downloadBtn, detailBtn, openBtn, folderBtn, deleteBtn);
+
+  const pick = el("input", { type: "checkbox", checked: selected.has(task.id) });
+  pick.setAttribute("aria-label", "选择任务 " + task.id);
+  pick.addEventListener("change", () => {
+    if (pick.checked) selected.add(task.id);
+    else selected.delete(task.id);
+    updateSelectionUi();
+  });
+
+  return el("tr", {}, [
+    el("td", { className: "sel" }, [pick]),
+    el("td", { className: "id", textContent: task.id }),
+    el("td", {}, [el("span", { className: "chip", textContent: task.kind, style: "margin:0" })]),
+    statusCell,
+    el("td", { className: "col-title" }, [label]),
+    el("td", { className: "num", textContent: humanSize(task.size_bytes) }),
+    el("td", {
+      className: "num",
+      textContent: task.kind === "hls" || task.kind === "dash" ? String(task.segments) : "-",
+    }),
+    el("td", { className: "num", textContent: humanDuration(task.duration) }),
+    el("td", { className: "actions" }, [actions]),
+  ]);
+}
+
+function renderRows(body, list, emptyText) {
+  body.replaceChildren();
+  if (!list.length) {
+    if (emptyText) body.append(el("tr", {}, [el("td", { colspan: 9, className: "empty", textContent: emptyText })]));
+    return;
+  }
+  for (const task of list) body.append(taskRow(task));
+}
+
+function renderTasks() {
+  const shown = visibleTasks();
+  const big = shown.filter(qualifies);
+  const small = shown.filter((task) => !qualifies(task));
+
+  renderRows($("#rows"), big, "");
+  renderRows($("#ignoredRows"), small, "");
+  ignoredTasks = small;
+
+  const group = $("#ignoredGroup");
+  group.style.display = small.length ? "block" : "none";
+  $("#ignoredText").textContent =
+    "已折叠 " + small.length + " 个小视频（时长 < " + thresholds.min_seconds + " 秒且大小 < " +
+    thresholds.min_size_mb + " MiB，不自动下载）";
+
+  updateSelectionUi();
+}
+
+async function refreshTasks(force) {
+  try {
+    const data = await api("/api/tasks?limit=500");
+    tasks = data.tasks;
+    // Drop selections for tasks that no longer exist.
+    const alive = new Set(tasks.map((task) => task.id));
+    for (const id of Array.from(selected)) {
+      if (!alive.has(id)) selected.delete(id);
+    }
+    if (data.filter) thresholds = data.filter;
+    $("#captureAutoTip").dataset.tip =
+      "时长 ≥ " + thresholds.min_seconds + " 秒或大小 ≥ " + thresholds.min_size_mb +
+      " MiB 的媒体会自动下载（可在设置里改阈值）；更小的折叠在列表底部，可手动下载。" +
+      "DRM 与直播流不会自动下载。";
+    countsText = Object.entries(data.counts).map(([key, value]) => key + " " + value).join(" · ");
+    renderSummary();
+    $("#outputDir").textContent = data.output_dir;
+
+    // Only touch the DOM when something changed, and never while a dialog is
+    // open: re-rendering would swallow the click the user is about to make.
+    const signature = JSON.stringify(data.tasks);
+    const dialogOpen = Boolean(document.querySelector("dialog[open]"));
+    if (force || (!dialogOpen && signature !== lastTasksSignature)) {
+      lastTasksSignature = signature;
+      renderTasks();
+    } else {
+      updateSelectionUi();
+    }
+
+    if (currentDetail) {
+      const task = tasks.find((item) => item.id === currentDetail);
+      const fingerprint = task ? task.status + JSON.stringify(task.job) : "";
+      if (fingerprint !== lastDetailSignature) {
+        lastDetailSignature = fingerprint;
+        showDetail(currentDetail);
+      }
+    }
+  } catch (err) {
+    $("#taskSummary").textContent = "刷新失败：" + err.message;
+  }
+}
+
+function hideDetail() {
+  currentDetail = null;
+  $("#detail").hidden = true;
+}
+
+function kvRow(dl, key, value, className) {
+  dl.append(el("dt", { textContent: key }));
+  dl.append(el("dd", {
+    textContent: value === null || value === undefined || value === "" ? "-" : String(value),
+    className: className || "",
+  }));
+}
+
+async function showDetail(taskId) {
+  currentDetail = taskId;
+  try {
+    const data = await api("/api/tasks/" + taskId);
+    const task = data.task;
+    $("#detailTitle").textContent = "任务 " + task.id;
+    const dl = $("#detailBody");
+    dl.replaceChildren();
+    kvRow(dl, "标题", task.title);
+    kvRow(dl, "类型", task.kind + " (" + (task.mime || "未知") + ")");
+    kvRow(dl, "状态", task.status, "st-" + task.status);
+    kvRow(dl, "来源", task.source);
+    kvRow(dl, "页面", task.page_url, "mono");
+    kvRow(dl, "地址", task.url, "mono");
+    kvRow(dl, "分片", task.segments);
+    kvRow(dl, "时长", humanDuration(task.duration));
+    kvRow(dl, "输出", task.output_path, "mono");
+    if (task.error) kvRow(dl, "错误", task.error, "bad");
+    if (task.job && task.job.status === "running") {
+      kvRow(dl, "进度", task.job.message + " (" + humanSize(task.job.bytes_done) + ")");
+    }
+    $("#detailLogs").textContent = data.logs.map((entry) =>
+      entry.ts.replace("T", " ").replace("+00:00", "") + "  " + entry.level.padEnd(7) + " " + entry.message
+    ).join("\n") || "（暂无日志）";
+    $("#detail").hidden = false;
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+$("#closeDetail").addEventListener("click", hideDetail);
+
+/* ------------------------------------------------------- download dialog */
+let dialogTask = null;
+
+function openDownloadDialog(task) {
+  dialogTask = task;
+  $("#dlTaskId").textContent = task.id;
+  $("#dlForce").checked = false;
+  $("#dlKeep").checked = keepSegmentsDefault;
+  $("#dlOutput").value = "";
+  $("#downloadDialog").showModal();
+}
+
+$("#downloadDialog").addEventListener("close", async () => {
+  if ($("#downloadDialog").returnValue !== "ok" || !dialogTask) return;
+  const task = dialogTask;
+  dialogTask = null;
+  const params = new URLSearchParams();
+  if ($("#dlForce").checked) params.set("force", "true");
+  params.set("keep_segments", $("#dlKeep").checked ? "true" : "false");
+  const output = $("#dlOutput").value.trim();
+  if (output) params.set("output_dir", output);
+  try {
+    await api("/api/tasks/" + task.id + "/download?" + params.toString(), { method: "POST" });
+    toast("已开始下载 " + task.id);
+    refreshTasks();
+  } catch (err) { toast(err.message); }
+});
+
+/* ---------------------------------------------------------------- capture */
+let capturePoll = null;
+
+function renderCapture(capture) {
+  const pill = $("#capturePill");
+  const log = $("#captureLog");
+  if (!capture) {
+    pill.className = "pill";
+    pill.textContent = "未开始";
+    $("#captureMeta").textContent = "还没有会话";
+    log.hidden = true;
+    log.textContent = "";
+    $("#openBrowser").disabled = false;
+    $("#startCapture").disabled = false;
+    $("#startCapture").textContent = "开始捕获";
+    $("#stopCapture").disabled = true;
+    return;
+  }
+  const running = capture.state === "running";
+  const armed = Boolean(capture.armed);
+  const words = { idle: "未开始", running: "进行中", finished: "已结束", failed: "失败" };
+  let label = words[capture.state] || capture.state;
+  if (running && !armed) label = "浏览器已打开";
+  else if (running && armed) label = "识别中";
+  pill.className = "pill " + (running ? "run" : capture.state === "failed" ? "fail" : "done");
+  pill.textContent = label;
+  $("#captureMeta").textContent =
+    humanElapsed(capture.elapsed) + " · 识别 " + capture.task_ids.length + " 个" +
+    (capture.auto_download ? " · 自动下载开" : "") +
+    (capture.error ? " · 错误：" + capture.error : "");
+  $("#captureMeta").title = capture.url;
+  $("#openBrowser").disabled = running;
+  $("#startCapture").disabled = running && armed;
+  $("#startCapture").textContent = running && !armed ? "开始识别" : "开始捕获";
+  $("#stopCapture").disabled = !running;
+  const icons = {
+    task: "+", update: "↳", "auto-start": "↓", "auto-done": "✔", "auto-failed": "✘",
+    "auto-skipped": "·", warning: "!", error: "✘", info: "·", done: "■",
+  };
+  log.hidden = false;
+  log.textContent = capture.events.map((event) => (icons[event.kind] || "·") + " " + event.message).join("\n")
+    || "（还没有事件）";
+  log.scrollTop = log.scrollHeight;
+}
+
+async function pollCapture() {
+  try {
+    const data = await api("/api/capture");
+    renderCapture(data.capture);
+    const running = Boolean(data.capture && data.capture.state === "running");
+    if (running && !capturePoll) {
+      capturePoll = setInterval(pollCapture, 1200);
+    } else if (!running && capturePoll) {
+      clearInterval(capturePoll);
+      capturePoll = null;
+      refreshTasks();
+      refreshHealth();
+    }
+  } catch (err) {
+    $("#captureMeta").textContent = "状态读取失败：" + err.message;
+  }
+}
+
+function capturePayload(openOnly) {
+  const secondsRaw = $("#captureSeconds").value.trim();
+  const payload = {
+    url: $("#captureUrl").value.trim(),
+    headless: $("#captureHeadless").checked,
+    use_proxy: $("#captureProxy").checked,
+    auto_download: $("#captureAuto").checked,
+    open_only: Boolean(openOnly),
+  };
+  const channel = $("#captureChannel").value;
+  if (channel) payload.channel = channel;
+  if (secondsRaw) payload.seconds = Number(secondsRaw);
+  return payload;
+}
+
+async function startSession(openOnly) {
+  const payload = capturePayload(openOnly);
+  if (!payload.url) { toast("请填写网页 URL"); $("#captureUrl").focus(); return false; }
+  try {
+    const data = await api("/api/capture", { method: "POST", json: payload });
+    renderCapture(data.capture);
+    toast(openOnly ? "浏览器已打开，找到视频页后点「开始识别」" : "已启动捕获，请在浏览器里播放视频");
+    if (!capturePoll) capturePoll = setInterval(pollCapture, 1200);
+    refreshTasks();
+    refreshHealth();
+    return true;
+  } catch (err) {
+    toast(err.message);
+    return false;
+  }
+}
+
+$("#captureHelp").addEventListener("click", () => {
+  const box = $("#captureHelpText");
+  box.hidden = !box.hidden;
+  $("#captureHelp").textContent = box.hidden ? "使用说明" : "收起说明";
+});
+
+$("#openBrowser").addEventListener("click", () => startSession(true));
+
+$("#captureUrl").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    $("#startCapture").click();
+  }
+});
+
+$("#startCapture").addEventListener("click", async () => {
+  let capture = null;
+  try {
+    capture = (await api("/api/capture")).capture;
+  } catch (err) { /* fall through to a fresh start */ }
+  if (capture && capture.state === "running" && !capture.armed) {
+    try {
+      const data = await api("/api/capture/arm", { method: "POST" });
+      renderCapture(data.capture);
+      toast("已开始识别");
+      if (!capturePoll) capturePoll = setInterval(pollCapture, 1200);
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  await startSession(false);
+});
+
+$("#stopCapture").addEventListener("click", async () => {
+  try {
+    await api("/api/capture/stop", { method: "POST" });
+    toast("正在停止会话（等待自动下载收尾）");
+    pollCapture();
+  } catch (err) { toast(err.message); }
+});
+
+/* ------------------------------------------------------------------ clean */
+let cleanPlan = null;
+
+async function loadCleanPreview() {
+  const params = new URLSearchParams();
+  if ($("#cleanFailed").checked) params.set("failed", "true");
+  if ($("#cleanCompleted").checked) params.set("completed", "true");
+  if ($("#cleanAll").checked) params.set("everything", "true");
+  try {
+    cleanPlan = await api("/api/clean?" + params.toString());
+    $("#workRoot").textContent = cleanPlan.work_root;
+    const rows = $("#cleanRows");
+    rows.replaceChildren();
+    for (const entry of cleanPlan.remove) {
+      rows.append(el("tr", {}, [
+        el("td", { className: "id", textContent: entry.id }),
+        el("td", { className: "num", textContent: humanSize(entry.size) }),
+        el("td", { className: "muted", textContent: entry.reason }),
+      ]));
+    }
+    $("#cleanTable").style.display = cleanPlan.remove.length ? "block" : "none";
+    $("#cleanSummary").textContent = cleanPlan.remove.length
+      ? "可删除 " + cleanPlan.remove.length + " 个目录，释放 " + humanSize(cleanPlan.total_bytes) + "。" +
+        (cleanPlan.keep.length ? "保留 " + cleanPlan.keep.length + " 个。" : "")
+      : "没有需要清理的目录" + (cleanPlan.keep.length ? "（保留 " + cleanPlan.keep.length + " 个）" : "") + "。";
+    $("#cleanApply").disabled = !cleanPlan.remove.length;
+  } catch (err) {
+    $("#cleanSummary").textContent = "预览失败：" + err.message;
+    $("#cleanApply").disabled = true;
+  }
+}
+
+for (const id of ["cleanFailed", "cleanCompleted", "cleanAll"]) {
+  $("#" + id).addEventListener("change", loadCleanPreview);
+}
+$("#cleanPreview").addEventListener("click", loadCleanPreview);
+
+$("#cleanApply").addEventListener("click", async () => {
+  if (!cleanPlan || !cleanPlan.remove.length) return;
+  if (!confirm("删除 " + cleanPlan.remove.length + " 个目录，释放 " + humanSize(cleanPlan.total_bytes) + "？")) return;
+  try {
+    const payload = {
+      failed: $("#cleanFailed").checked,
+      completed: $("#cleanCompleted").checked,
+      everything: $("#cleanAll").checked,
+    };
+    const data = await api("/api/clean", { method: "POST", json: payload });
+    toast("已删除 " + data.removed.length + " 个目录，释放 " + humanSize(data.bytes));
+    if (data.errors && data.errors.length) toast("有 " + data.errors.length + " 个目录删除失败");
+    loadCleanPreview();
+  } catch (err) { toast(err.message); }
+});
+
+/* ----------------------------------------------------------------- config */
+let configLoaded = false;
+let keepSegmentsDefault = false;
+const SECTION_LABELS = {
+  general: "通用", capture: "捕获", "capture.proxy": "捕获 · 代理", download: "下载",
+  ffmpeg: "合并", panel: "面板",
+};
+
+function configField(path, meta, display) {
+  const wrap = el("label", { className: "field" });
+  const name = display || path;
+  const title = el("span", { textContent: name });
+  const hint = meta.help;
+  let input;
+  if (meta.type === "bool") {
+    input = el("input", { type: "checkbox", checked: Boolean(meta.value) });
+    wrap.className = "switch";
+    const track = el("i", { className: "track" });
+    const text = el("span", { textContent: name });
+    if (hint) text.append(tipBadge(hint, false, path));
+    wrap.append(input, track, text);
+    input.dataset.original = String(Boolean(meta.value));
+  } else if (meta.type === "int" || meta.type === "float") {
+    input = el("input", { type: "number", value: String(meta.value), step: meta.type === "int" ? "1" : "any" });
+    input.dataset.original = String(meta.value);
+    if (hint) title.append(tipBadge(hint, false, path));
+    wrap.append(title, input);
+  } else if (meta.type === "list") {
+    input = el("input", { type: "text", value: (meta.value || []).join(", ") });
+    input.dataset.original = (meta.value || []).join(", ");
+    if (hint) title.append(tipBadge(hint, false, path));
+    wrap.append(title, input);
+  } else {
+    const value = meta.value === null || meta.value === undefined ? "" : String(meta.value);
+    input = el("input", { type: "text", value: value });
+    input.dataset.original = value;
+    if (hint) title.append(tipBadge(hint, false, path));
+    wrap.append(title, input);
+  }
+  input.dataset.path = path;
+  input.dataset.type = meta.type;
+  return wrap;
+}
+
+function renderConfig(data) {
+  const paths = $("#configPaths");
+  paths.replaceChildren();
+  for (const [key, value] of Object.entries(data.paths)) kvRow(paths, key, value, "mono");
+  $("#configFile").textContent = data.config_path;
+
+  const groups = {};
+  for (const [path, meta] of Object.entries(data.values)) {
+    const parts = path.split(".");
+    const label = parts[0] === "capture" && parts[1] === "proxy" ? "capture.proxy" : parts[0];
+    (groups[label] = groups[label] || []).push([path, meta]);
+  }
+  const container = $("#configGroups");
+  container.replaceChildren();
+  for (const [label, entries] of Object.entries(groups)) {
+    const group = el("div", { className: "group" });
+    group.append(el("h3", { textContent: SECTION_LABELS[label] || label }));
+    const grid = el("div", { className: "grid" });
+    for (const [path, meta] of entries) {
+      grid.append(configField(path, meta, path.slice(path.split(".")[0].length + 1)));
+    }
+    group.append(grid);
+    container.append(group);
+  }
+  $("#configState").textContent = "";
+  configLoaded = true;
+}
+
+async function loadConfig(fromDisk = false) {
+  try {
+    const payload = fromDisk
+      ? await api("/api/config/reload", { method: "POST" })
+      : await api("/api/config");
+    renderConfig(payload);
+    if (fromDisk) toast("已从磁盘重新读取配置");
+  } catch (err) {
+    toast((fromDisk ? "重读配置失败：" : "读取配置失败：") + err.message);
+  }
+}
+
+$("#reloadConfig").addEventListener("click", () => loadConfig(true));
+
+$("#configGroups").addEventListener("input", () => {
+  $("#configState").textContent = "有未保存的修改";
+});
+$("#configGroups").addEventListener("change", () => {
+  $("#configState").textContent = "有未保存的修改";
+});
+
+$("#saveConfig").addEventListener("click", async () => {
+  const changes = [];
+  for (const input of $$("#configGroups input[data-path]")) {
+    const type = input.dataset.type;
+    let current;
+    if (type === "bool") current = String(input.checked);
+    else if (type === "list") current = input.value.split(",").map((item) => item.trim()).filter(Boolean).join(", ");
+    else current = input.value;
+    if (current === input.dataset.original) continue;
+    changes.push([input.dataset.path, current]);
+  }
+  if (!changes.length) { toast("没有修改"); return; }
+  let saved = 0;
+  for (const [path, raw] of changes) {
+    try {
+      await api("/api/config", { method: "POST", json: { path: path, value: raw } });
+      saved += 1;
+    } catch (err) {
+      toast(path + "：" + err.message);
+    }
+  }
+  $("#configState").textContent = "已保存 " + saved + "/" + changes.length + " 项";
+  toast("已保存 " + saved + " 项配置");
+  if (saved) loadConfig();
+});
+
+/* ----------------------------------------------------------------- doctor */
+$("#runDoctor").addEventListener("click", async () => {
+  $("#doctorSummary").textContent = "检查中…";
+  try {
+    const data = await api("/api/doctor");
+    const rows = $("#doctorRows");
+    rows.replaceChildren();
+    for (const check of data.checks) {
+      const style = check.status === "ok" ? "ok" : check.status === "warn" ? "warn" : "bad";
+      const label = check.status === "ok" ? "正常" : check.status === "warn" ? "注意" : "失败";
+      rows.append(el("tr", {}, [
+        el("td", { textContent: check.name }),
+        el("td", { className: style, textContent: label }),
+        el("td", { className: "muted", textContent: check.detail }),
+      ]));
+    }
+    $("#doctorTable").style.display = "block";
+    $("#doctorSummary").textContent = data.ok ? "全部通过" : "存在失败项，见下表";
+  } catch (err) {
+    $("#doctorSummary").textContent = "自检失败：" + err.message;
+  }
+});
+
+/* ------------------------------------------------------------------- init */
+$("#refreshTasks").append(icon("refresh"));
+$("#openOutputDir").append(icon("folder"));
+$("#closeDetail").append(icon("close"));
+
+function applyFilters() {
+  renderSummary();
+  renderTasks();
+}
+$("#search").addEventListener("input", applyFilters);
+$("#statusFilter").addEventListener("change", applyFilters);
+$("#kindFilter").addEventListener("change", applyFilters);
+$("#refreshTasks").addEventListener("click", () => refreshTasks(true));
+$("#selectAll").addEventListener("change", (event) => {
+  // The header checkbox lives on the main table, which only lists the
+  // qualifying (non-collapsed) tasks.
+  const ids = visibleTasks().filter(qualifies).map((task) => task.id);
+  for (const id of ids) {
+    if (event.target.checked) selected.add(id);
+    else selected.delete(id);
+  }
+  renderTasks();
+});
+$("#clearSelection").addEventListener("click", () => {
+  selected.clear();
+  renderTasks();
+});
+$("#openOutputDir").addEventListener("click", async () => {
+  try {
+    const data = await api("/api/open/output-dir", { method: "POST" });
+    toast("已打开目录 " + data.revealed);
+  } catch (err) { toast(err.message); }
+});
+$("#deleteSelected").addEventListener("click", async () => {
+  const ids = Array.from(selected);
+  if (!ids.length) return;
+  const message =
+    "删除 " + ids.length + " 条任务记录？\n" +
+    "已下载的文件不会被删除；分片目录之后可在「设置 → 清理工作目录」一键回收。";
+  if (!confirm(message)) return;
+  try {
+    const data = await api("/api/tasks/delete", { method: "POST", json: { ids: ids } });
+    for (const id of data.deleted) selected.delete(id);
+    const failed = (data.skipped || []).length;
+    toast(
+      "已删除 " + data.deleted.length + " 条" +
+      (failed ? "，" + failed + " 条跳过（" + data.skipped[0].reason + "）" : "")
+    );
+    if (currentDetail && data.deleted.includes(currentDetail)) hideDetail();
+    refreshTasks(true);
+  } catch (err) { toast(err.message); }
+});
+$("#clearIgnored").addEventListener("click", async (event) => {
+  // The button lives inside <summary>; do not toggle the folded list.
+  event.preventDefault();
+  event.stopPropagation();
+  const ids = ignoredTasks.map((task) => task.id);
+  if (!ids.length) return;
+  const message =
+    "删除 " + ids.length + " 条折叠任务记录？\n" +
+    "已下载的文件不会被删除；分片目录之后可在「设置 → 清理工作目录」一键回收。";
+  if (!confirm(message)) return;
+  try {
+    const data = await api("/api/tasks/delete", { method: "POST", json: { ids: ids } });
+    for (const id of data.deleted) selected.delete(id);
+    const failed = (data.skipped || []).length;
+    toast(
+      "已删除 " + data.deleted.length + " 条折叠任务" +
+      (failed ? "，" + failed + " 条跳过（" + data.skipped[0].reason + "）" : "")
+    );
+    refreshTasks(true);
+  } catch (err) { toast(err.message); }
+});
+$("#downloadPending").addEventListener("click", async () => {
+  try {
+    const data = await api("/api/download/pending", { method: "POST" });
+    toast(data.started.length ? "已排队 " + data.started.length + " 个任务" : "没有待下载的任务");
+    refreshTasks();
+  } catch (err) { toast(err.message); }
+});
+
+async function refreshHealth() {
+  try {
+    const data = await api("/api/health");
+    $("#statusBox").classList.toggle("busy", Boolean(data.capturing));
+    $("#globalStatus").textContent = data.capturing ? "捕获中" : "空闲";
+    const host = $("#hostInfo");
+    host.textContent = data.home;
+    host.title = "v" + data.version + " · 数据目录 " + data.home;
+  } catch (err) {
+    $("#statusBox").classList.remove("busy");
+    $("#globalStatus").textContent = "面板不可用";
+  }
+}
+
+async function loadCaptureDefaults() {
+  try {
+    const data = await api("/api/config");
+    const value = (path) => (data.values[path] ? data.values[path].value : undefined);
+    const headless = value("capture.headless");
+    if (headless !== undefined) $("#captureHeadless").checked = Boolean(headless);
+    const proxy = value("capture.proxy.enabled");
+    if (proxy !== undefined) $("#captureProxy").checked = Boolean(proxy);
+    const auto = value("capture.auto_download");
+    if (auto !== undefined) $("#captureAuto").checked = Boolean(auto);
+    const listen = value("capture.listen_seconds");
+    if (listen) $("#captureSeconds").placeholder = String(listen);
+    const keep = value("general.keep_segments");
+    if (keep !== undefined) keepSegmentsDefault = Boolean(keep);
+  } catch (err) { /* defaults stay as rendered */ }
+}
+
+document.addEventListener("keydown", (event) => {
+  const tag = document.activeElement ? document.activeElement.tagName : "";
+  const typing = tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
+  if (event.key === "/" && !typing) {
+    event.preventDefault();
+    $("#search").focus();
+  } else if (event.key === "Escape" && currentDetail && !document.querySelector("dialog[open]")) {
+    hideDetail();
+  }
+});
+
+if (location.hash) showTab(location.hash.slice(1));
+refreshHealth();
+refreshTasks();
+pollCapture();
+loadCleanPreview();
+loadCaptureDefaults();
+setInterval(refreshTasks, 2500);
+setInterval(refreshHealth, 10000);
+setInterval(() => { if (!capturePoll) pollCapture(); }, 5000);
+</script>
+</body>
+</html>
