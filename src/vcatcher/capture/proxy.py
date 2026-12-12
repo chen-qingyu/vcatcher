@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,11 +117,26 @@ def upstream_reachable(upstream: str, timeout: float = 1.0) -> bool:
 
 # Common local proxy ports: Clash, Clash Verge Rev, V2Ray/Shadowsocks.
 _COMMON_UPSTREAM_PORTS = (7890, 7897, 7891, 1080, 10808, 8889)
+#: Short connect timeout: a filtered port must not hold up capture startup.
+_PROBE_TIMEOUT = 0.35
 
 
 def detect_upstreams(ports: tuple[int, ...] = _COMMON_UPSTREAM_PORTS) -> list[int]:
     """Open local proxy ports, so ``doctor`` can suggest a working upstream."""
-    return [port for port in ports if _port_in_use(port)]
+    found: dict[int, bool] = {}
+
+    def probe(port: int) -> None:
+        if _port_in_use(port):
+            found[port] = True
+
+    # Probe in parallel: a port that silently drops packets costs the whole
+    # timeout, and six of those in a row delay the browser by seconds.
+    threads = [threading.Thread(target=probe, args=(port,), daemon=True) for port in ports]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=_PROBE_TIMEOUT + 0.3)
+    return [port for port in ports if found.get(port)]
 
 
 def resolve_upstream(config: ProxySettings, *, allow_detect: bool = True) -> str:
@@ -131,17 +147,16 @@ def resolve_upstream(config: ProxySettings, *, allow_detect: bool = True) -> str
     """
     if not config.upstream:
         return ""
-    if upstream_reachable(config.upstream):
+    if upstream_reachable(config.upstream, timeout=_PROBE_TIMEOUT):
         return config.upstream
     if not allow_detect:
         return ""
 
     configured_port = _port_of(config.upstream)
-    for port in _COMMON_UPSTREAM_PORTS:
-        if port == configured_port:
-            continue
+    candidates = tuple(port for port in _COMMON_UPSTREAM_PORTS if port != configured_port)
+    for port in detect_upstreams(candidates):
         candidate = f"http://127.0.0.1:{port}"
-        if upstream_reachable(candidate):
+        if upstream_reachable(candidate, timeout=_PROBE_TIMEOUT):
             logger.warning("上游 %s 不可用，自动改用 %s", config.upstream, candidate)
             return candidate
     logger.warning("未检测到本地代理，%s 将以直连模式运行", "mitmproxy")

@@ -132,6 +132,8 @@ class CaptureSession:
         self._ctx: Any = None
         #: After ``stop()`` the console must not keep printing download ticks.
         self._quiet_auto = False
+        #: Wall-clock seconds spent starting the proxy and the browser.
+        self._startup_cost: tuple[float, float] = (0.0, 0.0)
 
     def start(self) -> None:
         """Launch the capture thread, refusing to start twice."""
@@ -246,12 +248,17 @@ class CaptureSession:
 
         settings = self.settings
         options = self.options
+        startup = time.monotonic()
+        self._emit("info", "正在启动代理抓包…")
         proxy_session, proxy_tail = self._start_proxy()
+        proxy_cost = time.monotonic() - startup
         if proxy_session is not None:
             # Downloads must follow the upstream that actually answered.
             settings.capture.proxy.upstream = proxy_session.upstream
 
+        self._emit("info", "正在启动浏览器…")
         browser = self._browser_options(proxy_session)
+        browser_cost = time.monotonic()
         listen = options.seconds if options.seconds is not None else settings.capture.listen_seconds
 
         reported: set[str] = set()
@@ -269,6 +276,7 @@ class CaptureSession:
 
         try:
             with open_browser(browser) as (context, page):
+                self._startup_cost = (proxy_cost, time.monotonic() - browser_cost)
                 ctx = _CaptureLoop(
                     context=context,
                     page=page,
@@ -292,7 +300,8 @@ class CaptureSession:
         """Attach sniffers to the page, then poll until the loop stops."""
         self._emit(
             "info",
-            f"浏览器已启动 channel={ctx.browser.channel} headless={ctx.browser.headless}",
+            f"浏览器已启动 channel={ctx.browser.channel} headless={ctx.browser.headless}"
+            f"（代理 {self._startup_cost[0]:.1f}s / 浏览器 {self._startup_cost[1]:.1f}s）",
         )
         self._emit_backends(ctx.proxy_session, ctx.auto)
         self._install_probe(ctx.context)

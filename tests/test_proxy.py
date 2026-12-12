@@ -280,7 +280,12 @@ def test_mitmproxy_moves_to_a_free_port(settings) -> None:
 # --------------------------------------------------------------------------
 def test_resolve_upstream_prefers_configured_then_detects(monkeypatch) -> None:
     open_urls = {"http://127.0.0.1:7897"}
-    monkeypatch.setattr(proxy_module, "upstream_reachable", lambda url, _timeout=1.0: url in open_urls)
+    monkeypatch.setattr(proxy_module, "upstream_reachable", lambda url, **_: url in open_urls)
+    monkeypatch.setattr(
+        proxy_module,
+        "detect_upstreams",
+        lambda ports=(): [port for port in ports if f"http://127.0.0.1:{port}" in open_urls],
+    )
     monkeypatch.setattr(proxy_module, "_COMMON_UPSTREAM_PORTS", (7897, 7890))
     resolve = proxy_module.resolve_upstream
 
