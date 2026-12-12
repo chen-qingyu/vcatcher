@@ -1,6 +1,6 @@
 [project]
 name = "vcatcher"
-version = "0.1.0"
+version = "1.0.0"
 description = "Video Catcher - local-only webpage video stream capture and archiving tool"
 readme = "README.md"
 requires-python = ">=3.14"
