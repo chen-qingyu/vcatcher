@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -500,3 +501,19 @@ def test_aes128_segment_download_decrypts_in_place(server, settings, tmp_path: P
     with Downloader(settings.download) as downloader:
         again = downloader.download_segments([segment], tmp_path / "enc", decrypt=True)
     assert again.skipped == 1 and again.decrypted == 0
+
+
+def test_progress_tracker_emits_between_segments() -> None:
+    """A slow segment must not freeze the bar: the tracker ticks on its own."""
+    from vcatcher.download.progress import ProgressTracker
+
+    events: list[ProgressEvent] = []
+    tracker = ProgressTracker(total=10, callback=events.append, tick=0.02)
+    tracker.start()
+    time.sleep(0.12)
+    tracker.close()
+
+    assert len(events) >= 2
+    settled = len(events)
+    time.sleep(0.08)
+    assert len(events) == settled

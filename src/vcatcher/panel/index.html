@@ -379,7 +379,7 @@
           <option value="skipped">skipped</option>
         </select>
         <button id="downloadPending" title="把所有 ready / discovered / 失败的任务排队下载（已完成的会跳过）">下载待下载</button>
-        <button id="refreshTasks" class="icon" title="立即刷新（平时每 2.5 秒自动刷新）" aria-label="刷新任务列表"></button>
+<button id="refreshTasks" class="icon" title="立即刷新（平时每秒自动刷新）" aria-label="刷新任务列表"></button>
         <button id="openOutputDir" class="icon" title="在文件管理器里打开成品输出目录" aria-label="打开输出目录"></button>
       </div>
 
@@ -1543,7 +1543,7 @@ refreshTasks();
 pollCapture();
 loadCleanPreview();
 loadCaptureDefaults();
-setInterval(refreshTasks, 2500);
+setInterval(refreshTasks, 1000);
 setInterval(refreshHealth, 10000);
 setInterval(() => { if (!capturePoll) pollCapture(); }, 5000);
 </script>

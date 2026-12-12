@@ -26,7 +26,7 @@ from ..models import (
     human_duration,
     human_size,
 )
-from .client import Downloader, DownloadError, SegmentResult
+from .client import Downloader, DownloadError, SegmentResult, _CancelledError
 from .ffmpeg import (
     FFmpegError,
     MediaInfo,
@@ -184,6 +184,14 @@ class TaskPipeline:
         self.settings = settings
         self.on_progress = on_progress
         self.on_log = on_log
+        #: The downloader of the run in progress, so a caller can cancel it.
+        self._current: Downloader | None = None
+
+    def cancel(self) -> None:
+        """Ask the running download to stop at the next chunk boundary."""
+        current = self._current
+        if current is not None:
+            current.cancel()
 
     def run(
         self,
@@ -233,6 +241,13 @@ class TaskPipeline:
             self.store.update_status(task.id, TaskStatus.FAILED, error=message)
             self._log(task, f"失败：{message}", "ERROR")
             raise PipelineError(message) from exc
+        except _CancelledError:
+            # Interrupted on purpose: keep the task resumable instead of failed.
+            task.status = TaskStatus.READY
+            task.error = "已中断，可续传"
+            self.store.update_status(task.id, TaskStatus.READY, error=task.error)
+            self._log(task, task.error, "WARNING")
+            raise PipelineError(task.error) from None
 
         task.status = TaskStatus.COMPLETED
         task.error = ""
@@ -526,12 +541,14 @@ class TaskPipeline:
     def _downloader(self, task: MediaTask) -> Downloader:
         from ..capture.proxy import resolve_download_proxy
 
-        return Downloader(
+        downloader = Downloader(
             self.settings.download,
             task.headers,
             on_progress=self.on_progress,
             proxy=resolve_download_proxy(self.settings),
         )
+        self._current = downloader
+        return downloader
 
     def _output_path(self, task: MediaTask, target_dir: Path) -> Path:
         base = task.title or str(task.extra.get("variant") or "") or task.id

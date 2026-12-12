@@ -6,9 +6,9 @@ Every file lands in ``<name>.part`` and is renamed only when complete, so
 
 import contextlib
 import logging
+import queue
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
@@ -80,6 +80,10 @@ class _RetryableError(Exception):
 
 class _RestartError(Exception):
     """The partial file cannot be resumed: delete it and fetch from zero."""
+
+
+class _CancelledError(Exception):
+    """The caller asked to stop; nothing is wrong with the transfer itself."""
 
 
 @dataclass(slots=True)
@@ -177,7 +181,17 @@ class Downloader:
             proxy=proxy or None,
         )
         self._closed = False
+        self._cancel = threading.Event()
         self.bytes_done = 0
+
+    def cancel(self) -> None:
+        """Ask every in-flight transfer to stop at the next chunk boundary."""
+        self._cancel.set()
+
+    @property
+    def cancelled(self) -> bool:
+        """Return whether :meth:`cancel` has been called."""
+        return self._cancel.is_set()
 
     def close(self) -> None:
         """Close the underlying HTTP client once."""
@@ -233,6 +247,8 @@ class Downloader:
         attempts = 0
         recovered = False
         while True:
+            if self._cancel.is_set():
+                raise _CancelledError("已中断")
             attempts += 1
             have = part.stat().st_size if part.exists() else 0
             if expected_total is not None and have >= expected_total:
@@ -308,10 +324,14 @@ class Downloader:
         progress_total: int | None,
     ) -> int:
         """Write the response body into ``part`` as ``plan`` describes."""
+        if self._cancel.is_set():
+            raise _CancelledError("已中断")
         written = 0
         try:
             with part.open(plan.mode) as fh:
                 for chunk in _iter_payload(response, plan.skip, plan.take, self._read_size()):
+                    if self._cancel.is_set():
+                        raise _CancelledError("已中断")
                     self.limiter.acquire(len(chunk))
                     fh.write(chunk)
                     written += len(chunk)
@@ -364,15 +384,55 @@ class Downloader:
             lock=threading.Lock(),
         )
 
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="vcatcher-seg") as pool:
-            futures = [pool.submit(self._fetch_segment, segment, target, job) for segment, target in targets]
-            for future in as_completed(futures):
-                future.result()
+        tracker.start()
+        pending: queue.Queue[tuple[Segment, Path]] = queue.Queue()
+        for target_pair in targets:
+            pending.put(target_pair)
+
+        # Daemon threads: a download left running must never keep the interpreter
+        # alive at exit (concurrent.futures' atexit join is where Ctrl+C used to
+        # land, printing "Exception ignored on threading shutdown").
+        workers = [
+            threading.Thread(
+                target=self._drain_segments,
+                args=(pending, job),
+                name=f"vcatcher-seg-{index}",
+                daemon=True,
+            )
+            for index in range(worker_count)
+        ]
+        try:
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+        except KeyboardInterrupt, _CancelledError:
+            # The workers are daemons, so returning now cannot block exit.
+            self.cancel()
+            raise
+        finally:
+            tracker.close()
 
         result.files.extend(target for _, target in targets if target.exists())
         if not result.ok:
             logger.warning("%d/%d segments failed in %s", result.failed, len(targets), dest_dir)
         return result
+
+    def _drain_segments(self, pending: queue.Queue[tuple[Segment, Path]], job: _SegmentJob) -> None:
+        """Take segment pairs off the queue until it drains or we are cancelled."""
+        while True:
+            try:
+                segment, target = pending.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._fetch_segment(segment, target, job)
+            except _CancelledError:
+                return
+            except Exception:
+                logger.exception("segment worker crashed")
+            finally:
+                pending.task_done()
 
     def _key_ring(self, segments: list[Segment], decrypt: bool) -> KeyRing | None:
         """Build the key cache only when the playlist actually needs decryption."""

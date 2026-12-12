@@ -10,9 +10,10 @@ vcatcher 通过 CDP 旁路监听网络请求、配合页面内 JS 注入识别�
 
 - Python **>= 3.14**，用 [uv](https://docs.astral.sh/uv/) 管理虚拟环境
 - [ffmpeg](https://ffmpeg.org/download.html) 在 `PATH`（或配 `ffmpeg.path`）
-- Playwright Chromium（`uv run playwright install chromium`）
-- 可选：系统 Edge / Chrome。Windows 推荐直接用 Edge（自带 H.264/AAC、更像真人浏览器）：
-  `vcatcher config set capture.channel msedge`
+- 系统 Edge / Chrome：Windows 默认驱动**系统 Edge**（自带 H.264/AAC 解码，也更像真人浏览器），
+  不需要下载 Playwright 内核
+- 可选：Playwright 自带 Chromium，仅当把 `capture.channel` 设为 `chromium` 时才需要
+  `uv run playwright install chromium`
 
 ## 安装
 
@@ -20,11 +21,12 @@ vcatcher 通过 CDP 旁路监听网络请求、配合页面内 JS 注入识别�
 git clone https://github.com/chen-qingyu/vcatcher.git
 cd vcatcher
 uv sync                                    # 含 mitmproxy
-uv run playwright install chromium
-uv run vcatcher doctor                     # 自检
+uv run vcatcher doctor                     # 自检（默认用系统 Edge）
 ```
 
 不想用 `uv run` 就 `.\.venv\Scripts\Activate.ps1`，之后直接敲 `vcatcher`。
+想改用 Playwright 自带内核，先 `uv run playwright install chromium`，再
+`vcatcher config set capture.channel chromium`。
 
 ## 快速开始
 
@@ -90,7 +92,7 @@ vcatcher doctor                        # Python / ffmpeg / Playwright / mitmdump
 vcatcher capture <url>                        # 打开窗口并立即监听
 vcatcher capture <url> --auto-download        # 识别后立刻后台下载（抢签名有效期）
 vcatcher capture <url> --seconds 120          # 限制监听时长
-vcatcher capture <url> --channel msedge       # 系统 Edge / chrome
+vcatcher capture <url> --channel msedge       # 系统 Edge / Chrome（Windows 默认）
 vcatcher capture <url> --headless             # 无界面（部分站点会识别自动化）
 vcatcher capture <url> --no-proxy             # 本次只用 CDP + 探针
 vcatcher capture <url> --open-only            # 只开浏览器，回车后再开始识别（先登录）
@@ -168,7 +170,7 @@ UA/Referer/Cookie 兜底等）都已内定成合理值，写进配置文件会�
 | `general.work_dir` | 空 = `<home>/work` | 分片与合并中间文件，最占磁盘 |
 | `general.keep_segments` | `false` | 合并成功后保留分片（默认删除省磁盘；失败的分片一定保留） |
 | `capture.headless` | `false` | 无窗口运行；要登录/过验证码时关掉 |
-| `capture.channel` | `chromium` | `chromium`（自带）/ `msedge` / `chrome`（系统浏览器） |
+| `capture.channel` | `msedge`（Windows）/ `chromium`（其他平台） | `msedge` / `chrome`＝系统浏览器；`chromium`＝Playwright 自带（需先 `playwright install chromium`） |
 | `capture.listen_seconds` | `3600` | 「开始识别」后自动停止监听的上限 |
 | `capture.auto_download` | `true` | 识别到媒体就自动下载 |
 | `capture.auto_download_min_seconds` / `min_size_mb` | `60` / `3` | 自动下载的时长 / 大小阈值（满足其一） |
@@ -233,7 +235,7 @@ vcatcher panel [--port 9000] [--no-browser] [-v]   # 默认 http://127.0.0.1:876
 
 细节：表单与每个配置项都有 `?` 悬浮说明（Tab 聚焦也显示，定位在固定层里，不会被窗口边缘裁掉）；
 按 `/` 聚焦搜索框，在 URL 输入框按回车直接开始捕获，「使用说明」默认收起；
-表格无变化不重绘、弹窗期间暂停重绘，否则 2.5 秒一次的刷新会吞掉点击；
+表格无变化不重绘、弹窗期间暂停重绘，否则每秒一次的刷新会吞掉点击；
 捕获会话跑在后台线程，关掉页面不影响；重复下载/重复开会话返回 409。
 
 安全：只监听 `127.0.0.1`（非回环 403）；所有写操作要求 `X-Vcatcher-Token`

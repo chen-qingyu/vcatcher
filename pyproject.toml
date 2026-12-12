@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.scripts]
-vcatcher = "vcatcher.cli:app"
+vcatcher = "vcatcher.cli:run"
 
 [dependency-groups]
 dev = [

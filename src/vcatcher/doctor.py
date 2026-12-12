@@ -4,6 +4,7 @@ Each check reports ``ok`` / ``warn`` / ``fail``; only ``fail`` means the tool
 cannot work at all (no ffmpeg, unwritable home, missing task database).
 """
 
+import os
 import shutil
 import sys
 from dataclasses import dataclass
@@ -33,6 +34,55 @@ class Check:
         return {"name": self.name, "status": self.status, "detail": self.detail}
 
 
+#: Executable names and Windows install paths of the system browsers we drive.
+_SYSTEM_BROWSERS: dict[str, tuple[tuple[str, ...], str]] = {
+    "msedge": (("msedge", "microsoft-edge"), r"Microsoft\Edge\Application\msedge.exe"),
+    "chrome": (("chrome", "google-chrome"), r"Google\Chrome\Application\chrome.exe"),
+}
+
+
+def _system_browser(channel: str) -> tuple[bool, str]:
+    """Locate the system browser that Playwright's ``channel`` would launch."""
+    spec = _SYSTEM_BROWSERS.get(channel)
+    if spec is None:
+        return False, f"未知 channel：{channel}；可选 chromium / chrome / msedge"
+    executable_names, relative = spec
+    candidates = [shutil.which(name) for name in executable_names]
+    if sys.platform == "win32":
+        roots = (
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("LOCALAPPDATA"),
+        )
+        candidates += [str(Path(root) / relative) for root in roots if root]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return True, candidate
+    return False, f"未找到系统 {channel}：装一个，或把 capture.channel 改回 chromium"
+
+
+def _browser_status(settings: Settings) -> tuple[str, bool, str]:
+    """Report whether the browser required by ``capture.channel`` is available."""
+    channel = settings.capture.channel
+    if channel != "chromium":
+        ok, detail = _system_browser(channel)
+        return f"浏览器（{channel}）", ok, detail
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            exe = Path(pw.chromium.executable_path)
+    except Exception as exc:  # noqa: BLE001 - report any import/launch failure
+        return (
+            "Playwright Chromium",
+            False,
+            f"不可用：{exc}（pip install playwright 后执行 playwright install chromium）",
+        )
+    if exe.exists():
+        return "Playwright Chromium", True, str(exe)
+    return "Playwright Chromium", False, f"未安装，执行：{sys.executable} -m playwright install chromium"
+
+
 def run_checks(settings: Settings, store: Store) -> list[Check]:
     """Run every environment check in display order and return the results."""
     checks: list[Check] = []
@@ -46,23 +96,8 @@ def run_checks(settings: Settings, store: Store) -> list[Check]:
     ffmpeg_ok, ffmpeg_detail = _ffmpeg_status(settings)
     add("ffmpeg", ffmpeg_ok, ffmpeg_detail)
 
-    try:
-        from playwright.sync_api import sync_playwright
-
-        with sync_playwright() as pw:
-            exe = Path(pw.chromium.executable_path)
-        add(
-            "Playwright Chromium",
-            exe.exists(),
-            str(exe) if exe.exists() else f"未安装，执行：{sys.executable} -m playwright install chromium",
-            warn=True,
-        )
-    except Exception as exc:  # noqa: BLE001 - report any import/launch failure
-        add(
-            "Playwright Chromium",
-            False,
-            f"不可用：{exc}（pip install playwright 后执行 playwright install chromium）",
-        )
+    browser_name, browser_ok, browser_detail = _browser_status(settings)
+    add(browser_name, browser_ok, browser_detail, warn=True)
 
     try:
         settings.ensure_dirs()

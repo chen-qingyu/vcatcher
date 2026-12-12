@@ -153,7 +153,10 @@ def capture(  # noqa: PLR0913 - Typer 参数即 CLI 选项，不能合并为参�
         float | None, typer.Option("--seconds", "-s", help="监听时长（秒），默认取配置")
     ] = None,
     channel: Annotated[
-        str | None, typer.Option("--channel", help="浏览器通道：chromium / chrome / msedge")
+        str | None,
+        typer.Option(
+            "--channel", help="浏览器通道：chromium / chrome / msedge（默认取配置，Windows 下为 msedge）"
+        ),
     ] = None,
     proxy: Annotated[
         bool | None,
@@ -209,7 +212,13 @@ def capture(  # noqa: PLR0913 - Typer 参数即 CLI 选项，不能合并为参�
         f" · 自动下载{'开' if auto else '关'} · Ctrl+C 结束[/dim]"
     )
 
-    session.start()
+    try:
+        session.start()
+    except KeyboardInterrupt:
+        session.stop()
+        session.wait(10)
+        console.print("\n[yellow]已中断[/yellow]")
+        raise typer.Exit(130) from None
     if open_only:
         console.print(
             "[cyan]浏览器已打开[/cyan] 登录、找到播放页后按 [bold]回车[/bold] 开始识别（Ctrl+C 直接退出）"
@@ -227,10 +236,19 @@ def capture(  # noqa: PLR0913 - Typer 参数即 CLI 选项，不能合并为参�
     try:
         session.wait()
     except KeyboardInterrupt:
-        console.print("\n[yellow]正在停止监听…[/yellow]")
+        console.print("\n[yellow]正在停止监听…[/yellow][dim]（再按一次 Ctrl+C 立即退出）[/dim]")
         session.stop()
-        if not session.wait(60):
-            console.print("[yellow]自动下载仍在进行；已下载的分片可续传。[/yellow]")
+        try:
+            finished = session.wait(60)
+        except KeyboardInterrupt:
+            # A second Ctrl+C means "stop waiting": segments on disk can resume.
+            console.print("\n[yellow]再次中断，立即退出（已下载的分片保留）[/yellow]")
+            session.cancel_downloads()
+            raise typer.Exit(130) from None
+        if not finished:
+            session.cancel_downloads()
+            session.wait(5)
+            console.print("[yellow]自动下载已取消；已下载的分片可续传。[/yellow]")
     if session.state == "failed" and session.error:
         raise _fail(session.error)
 
@@ -414,6 +432,7 @@ def _download_one(
         store, settings, on_progress=None if options.quiet else on_progress, on_log=on_log
     )
     progress.start()
+    interrupted = False
     try:
         outcome = pipeline.run(
             task,
@@ -421,8 +440,15 @@ def _download_one(
             output_dir=options.output_dir,
             keep_segments=options.keep_segments,
         )
+    except KeyboardInterrupt:
+        interrupted = True
+        raise typer.Exit(130) from None
     finally:
         progress.stop()
+        if interrupted:
+            # Leave the task resumable: the finished segments stay on disk.
+            store.update_status(task.id, TaskStatus.READY, error="已中断，可续传")
+            console.print("\n[yellow]已中断下载[/yellow]：已下载的分片保留，重跑同一任务会接着下。")
 
     if outcome.already_done:
         console.print(f"[green]已完成[/green] {outcome.output}")
@@ -811,5 +837,14 @@ def doctor(ctx: typer.Context) -> None:
         raise typer.Exit(1)
 
 
+def run() -> None:
+    """Console entry point: turn a stray Ctrl+C into a clean exit."""
+    try:
+        app()
+    except KeyboardInterrupt:
+        console.print("\n[yellow]已中断[/yellow]")
+        raise SystemExit(130) from None
+
+
 if __name__ == "__main__":  # pragma: no cover
-    app()
+    run()

@@ -77,6 +77,9 @@ MERGE_EXTRA_ARGS = ["-c", "copy"]
 MERGE_TIMEOUT = 3600.0
 PROXY_PORTS = range(8081, 8092)
 PANEL_HOST = "127.0.0.1"
+# Windows ships Edge: it decodes H.264/AAC out of the box and behaves less like
+# automation. Elsewhere the bundled Chromium is the only safe default.
+DEFAULT_CHANNEL = "msedge" if sys.platform == "win32" else "chromium"
 
 
 def upstream_mode(upstream: str) -> str:
@@ -117,8 +120,8 @@ class CaptureSettings:
     """Browser capture: channel, listen window and auto-download thresholds."""
 
     headless: bool = False
-    # chromium (bundled) | chrome | msedge — system browsers have H.264/AAC.
-    channel: str = "chromium"
+    # chrome | msedge (system, H.264/AAC) | chromium (bundled, needs install).
+    channel: str = DEFAULT_CHANNEL
     listen_seconds: float = 3600.0
     # Download a discovered task immediately: signed URLs expire in minutes.
     auto_download: bool = True
@@ -166,7 +169,8 @@ SETTING_HELP: dict[str, str] = {
     "general.keep_segments": ("合并成功后是否保留分片。默认删除以省磁盘；下载失败时分片总会保留，方便续传。"),
     "capture.headless": "无窗口运行浏览器。需要登录、过验证码或站点反爬严格时关掉。",
     "capture.channel": (
-        "chromium＝Playwright 自带；msedge / chrome＝系统浏览器，自带 H.264/AAC 解码，更不容易被风控识别。"
+        "msedge（Windows 默认）/ chrome＝系统浏览器，自带 H.264/AAC 解码，更不容易被风控识别；"
+        "chromium＝Playwright 自带，需先 playwright install chromium。"
     ),
     "capture.listen_seconds": "「开始识别」后自动停止监听的上限秒数；不会关闭浏览器。",
     "capture.auto_download": "识别到媒体就自动下载。签名或令牌会过期的站点建议开启。",

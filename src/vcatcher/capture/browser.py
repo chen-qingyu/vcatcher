@@ -1,9 +1,10 @@
 """Playwright browser lifecycle for capture sessions.
 
 Uses a persistent profile so logins/consent choices survive between runs.
-Chromium is the default browser; ``channel = "chrome" | "msedge"`` reuses an
-installed browser when a site needs proprietary codecs (H.264/AAC) that the
-bundled Chromium build may lack.
+``channel = "chrome" | "msedge"`` drives an installed system browser instead of
+the bundled build, which is what most sites need for H.264/AAC. The dataclass
+default stays ``chromium`` so tests can rely on the Playwright build; the
+application default comes from ``capture.channel``.
 """
 
 import contextlib
@@ -63,6 +64,9 @@ def open_browser(options: BrowserOptions) -> Iterator[tuple[BrowserContext, Page
         "viewport": {"width": options.width, "height": options.height},
         "locale": options.locale,
         "accept_downloads": False,
+        # Playwright disables the Chromium sandbox by default, which makes Edge
+        # show a "unsupported command-line flag: --no-sandbox" infobar.
+        "chromium_sandbox": True,
         "args": [
             f"--window-size={options.width},{options.height}",
             "--autoplay-policy=no-user-gesture-required",

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from support import Assets, MediaServer, StaticServer, chromium_available
+from support import Assets, MediaServer, StaticServer, available_channel
 
 from vcatcher.models import MediaKind, MediaTask, TaskStatus
 from vcatcher.panel import JobRegistry, JobState, create_app
@@ -301,7 +301,7 @@ def test_capture_rejects_bad_url_and_double_start(client: TestClient) -> None:
     assert client.get("/api/capture").json()["capture"] is None
 
 
-@pytest.mark.skipif(not chromium_available(), reason="Chromium 未安装")
+@pytest.mark.skipif(available_channel() is None, reason="没有可用的浏览器")
 def test_capture_session_opens_browser_then_arms(client: TestClient, tmp_path: Path) -> None:
     root = tmp_path / "site"
     root.mkdir()

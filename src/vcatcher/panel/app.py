@@ -233,7 +233,9 @@ def _register_index_route(app: FastAPI) -> None:
     @app.get("/", response_class=HTMLResponse, dependencies=_LOCAL_DEPS)
     def index(request: Request) -> HTMLResponse:
         html = _INDEX.read_text(encoding="utf-8").replace(_TOKEN_PLACEHOLDER, request.app.state.token)
-        return HTMLResponse(html)
+        # The page is a build artifact of this process: never let a stale copy
+        # from the browser cache keep an old refresh interval alive.
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 def _register_task_routes(app: FastAPI, settings: Settings, store: Store) -> None:

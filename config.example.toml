@@ -14,8 +14,9 @@ keep_segments = false
 [capture]
 # 无窗口运行。需要登录、过验证码或站点反爬严格时关掉。
 headless = false
-# chromium＝Playwright 自带；msedge / chrome＝系统浏览器，自带 H.264/AAC 解码，更不容易被风控识别。
-channel = "chromium"
+# msedge＝系统 Edge（Windows 默认，自带 H.264/AAC，更不容易被风控识别）；
+# chrome＝系统 Chrome；chromium＝Playwright 自带，需先 `uv run playwright install chromium`。
+channel = "msedge"
 # 「开始识别」后自动停止监听的上限秒数；不会关闭浏览器。
 listen_seconds = 3600.0
 # 识别到媒体就自动下载。签名或令牌会过期的站点建议开启。

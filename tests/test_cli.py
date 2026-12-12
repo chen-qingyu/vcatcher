@@ -2,6 +2,7 @@ import json
 import tomllib
 from typing import TYPE_CHECKING
 
+import pytest
 from typer.testing import CliRunner
 
 from vcatcher import __version__
@@ -18,6 +19,39 @@ def test_help_and_version(home: Path) -> None:  # noqa: ARG001 - requests the is
     assert result.exit_code == 0
     for command in ("capture", "download", "list", "show", "clean", "config", "doctor"):
         assert command in result.output
+
+
+def test_download_stops_cleanly_on_interrupt(home: Path, store, monkeypatch) -> None:  # noqa: ARG001
+    from vcatcher.models import MediaKind, MediaTask, TaskStatus
+
+    task = MediaTask.create("https://cdn.example.com/v/interrupt.mp4", MediaKind.MP4)
+    task.status = TaskStatus.READY
+    store.upsert_task(task)
+
+    def boom(_self: object, *_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("vcatcher.download.pipeline.TaskPipeline.run", boom)
+
+    result = runner.invoke(app, ["download", task.id])
+
+    assert result.exit_code == 130
+    assert "已中断" in result.output
+    assert store.get_task(task.id).status is TaskStatus.READY
+
+
+def test_entry_point_turns_ctrl_c_into_exit_130(monkeypatch) -> None:
+    from vcatcher import cli as cli_module
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_module, "app", boom)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli_module.run()
+
+    assert excinfo.value.code == 130
 
     version = runner.invoke(app, ["version"])
     assert version.exit_code == 0

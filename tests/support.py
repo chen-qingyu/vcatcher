@@ -428,6 +428,18 @@ def chromium_available() -> bool:
         return False
 
 
+def available_channel() -> str | None:
+    """Return a browser channel the real-browser tests can actually drive."""
+    if chromium_available():
+        return "chromium"
+    from vcatcher.doctor import _system_browser
+
+    for channel in ("msedge", "chrome"):
+        if _system_browser(channel)[0]:
+            return channel
+    return None
+
+
 class _StaticHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args: object) -> None:  # silence test output
         pass

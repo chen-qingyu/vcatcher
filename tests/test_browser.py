@@ -8,7 +8,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from support import StaticServer, chromium_available
+from support import StaticServer, available_channel
 
 from vcatcher.capture.browser import BrowserOptions, open_browser
 from vcatcher.capture.cdp import NetworkSniffer
@@ -19,7 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-pytestmark = pytest.mark.skipif(not chromium_available(), reason="Chromium 未安装")
+CHANNEL = available_channel() or "chromium"
+pytestmark = pytest.mark.skipif(available_channel() is None, reason="没有可用的浏览器")
 
 PLAIN_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>普通页</title></head>
 <body><video id="v" src="sample.mp4" muted autoplay preload="auto"></video></body></html>"""
@@ -60,7 +61,7 @@ def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 
 def browser(tmp_path: Path) -> BrowserOptions:
-    return BrowserOptions(profile_dir=tmp_path / "profile", headless=True)
+    return BrowserOptions(profile_dir=tmp_path / "profile", headless=True, channel=CHANNEL)
 
 
 def wait_for(snapshot_fn, predicate, timeout: float = 15.0):

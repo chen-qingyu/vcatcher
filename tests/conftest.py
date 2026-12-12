@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING
 
 import pytest
-from support import Assets, build_assets, ffmpeg_available
+from support import Assets, available_channel, build_assets, ffmpeg_available
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -25,6 +25,8 @@ def settings(home: Path):  # noqa: ARG001 - requesting `home` applies the isolat
     # Proxy capture is on by default for real use; tests must not depend on a
     # locally running Clash, so it is opt-in per test.
     loaded.capture.proxy.enabled = False
+    # Drive whichever browser this machine actually has (bundled or system).
+    loaded.capture.channel = available_channel() or loaded.capture.channel
     loaded.ensure_dirs()
     return loaded
 

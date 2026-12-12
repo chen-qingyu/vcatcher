@@ -27,6 +27,10 @@ logger = logging.getLogger("vcatcher.capture.session")
 
 PROBE_INTERVAL_SECONDS = 2.0
 _MAX_EVENTS = 500
+#: Give in-flight auto downloads this long to finish before aborting them.
+_AUTO_FINISH_TIMEOUT = 10.0
+#: Grace period for a cancelled transfer to unwind at its next chunk boundary.
+_AUTO_CANCEL_GRACE = 5.0
 
 
 @dataclass(slots=True)
@@ -124,6 +128,10 @@ class CaptureSession:
             self._arm.set()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        #: Live loop context, kept so an interrupt can cancel auto downloads.
+        self._ctx: Any = None
+        #: After ``stop()`` the console must not keep printing download ticks.
+        self._quiet_auto = False
 
     def start(self) -> None:
         """Launch the capture thread, refusing to start twice."""
@@ -138,7 +146,14 @@ class CaptureSession:
 
     def stop(self) -> None:
         """Ask the loop to wind down; it still finishes in-flight auto downloads."""
+        self._quiet_auto = True
         self._stop.set()
+
+    def cancel_downloads(self) -> None:
+        """Stop in-flight auto downloads so the process can exit immediately."""
+        ctx = self._ctx
+        if ctx is not None and ctx.auto is not None:
+            ctx.auto.cancel()
 
     def begin_capture(self) -> bool:
         """Start listening on an already-open browser; False if it cannot."""
@@ -264,6 +279,7 @@ class CaptureSession:
                     proxy_tail=proxy_tail,
                     listen=listen,
                 )
+                self._ctx = ctx
                 self._pump(ctx)
         except BrowserLaunchError as exc:
             self.error = str(exc)
@@ -583,6 +599,8 @@ class CaptureSession:
                     "bytes_done": 0,
                     "bytes_total": None,
                 }
+        if self._quiet_auto and kind == "auto-progress":
+            return
         self._emit(kind, message, event.task, data)
 
     def _report_new(self, task: MediaTask, reported: set[str], auto: Any) -> None:
@@ -642,7 +660,12 @@ class CaptureSession:
             return
         if auto.active:
             self._emit("info", "等待自动下载完成…（已下载的分片可续传）")
-        remaining = auto.finish()
+        remaining = auto.finish(timeout=_AUTO_FINISH_TIMEOUT)
+        if remaining:
+            # The process is shutting down: abort the transfers instead of leaving
+            # worker threads for the interpreter to join at exit.
+            auto.cancel()
+            remaining = auto.finish(timeout=_AUTO_CANCEL_GRACE)
         if remaining:
             self._emit("warning", f"{remaining} 个自动下载未完成，可稍后单独下载")
 

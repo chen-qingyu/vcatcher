@@ -195,14 +195,15 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>代理链页</
 @requires_mitm
 def test_chain_browser_to_mitmproxy_to_upstream_captures_media(settings, tmp_path: Path) -> None:
     """Browser → mitmproxy → fake Clash must be visible end to end."""
-    from support import chromium_available
+    from support import available_channel
 
     from vcatcher.capture.browser import BrowserOptions, open_browser
     from vcatcher.capture.detector import MediaDetector
     from vcatcher.store import Store
 
-    if not chromium_available():
-        pytest.skip("Chromium 未安装")
+    channel = available_channel()
+    if channel is None:
+        pytest.skip("没有可用的浏览器")
 
     root = tmp_path / "site"
     root.mkdir()
@@ -217,6 +218,7 @@ def test_chain_browser_to_mitmproxy_to_upstream_captures_media(settings, tmp_pat
             options = BrowserOptions(
                 profile_dir=tmp_path / "profile",
                 headless=True,
+                channel=channel,
                 proxy_url=mitm.proxy_url,
                 ignore_https_errors=True,
             )

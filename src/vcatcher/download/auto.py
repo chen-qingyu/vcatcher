@@ -31,9 +31,9 @@ logger = logging.getLogger("vcatcher.auto")
 DEFAULT_SETTLE_SECONDS = 3.0
 DEFAULT_MIN_SECONDS = 60.0
 DEFAULT_MIN_SIZE_MB = 3.0
-# Auto downloads run for minutes; one line every 10s is enough to show they are
-# alive without drowning the task-discovery events in the panel feed.
-PROGRESS_INTERVAL = 10.0
+# The panel polls task state once per second, so forward progress at the same
+# rate; anything slower makes the bar look stuck on big segments.
+PROGRESS_INTERVAL = 1.0
 # Reasons the user benefits from seeing; blob/MSE placeholders are already
 # announced by the capture console and would only add noise.
 _NOTABLE = ("DRM", "直播")
@@ -89,6 +89,14 @@ class AutoDownloader:
         self._started: set[str] = set()
         self._announced: set[str] = set()
         self._threads: list[threading.Thread] = []
+        self._pipelines: list[TaskPipeline] = []
+
+    def cancel(self) -> None:
+        """Ask every in-flight auto download to stop at the next chunk boundary."""
+        with self._lock:
+            pipelines = list(self._pipelines)
+        for pipeline in pipelines:
+            pipeline.cancel()
 
     def offer(self, task: MediaTask) -> None:
         """Consider a task the detector just produced (called from capture)."""
@@ -118,7 +126,7 @@ class AutoDownloader:
         for key in due:
             self._start(key)
 
-    def finish(self) -> int:
+    def finish(self, timeout: float | None = None) -> int:
         """Start anything still pending and wait; returns threads left running."""
         with self._lock:
             pending = [key for key in self._deadlines if key not in self._started]
@@ -126,9 +134,12 @@ class AutoDownloader:
             self._start(key)
 
         threads = list(self._threads)
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
             for thread in threads:
                 while thread.is_alive():
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return sum(1 for item in threads if item.is_alive())
                     thread.join(0.2)
         except KeyboardInterrupt:
             logger.info("auto download wait interrupted; partial segments stay resumable")
@@ -190,7 +201,15 @@ class AutoDownloader:
         try:
             # Reload: the capture loop may have merged more segments meanwhile.
             fresh = self.store.get_task(task.id) or task
-            outcome = TaskPipeline(self.store, self.settings, on_progress=on_progress).run(fresh)
+            pipeline = TaskPipeline(self.store, self.settings, on_progress=on_progress)
+            with self._lock:
+                self._pipelines.append(pipeline)
+            try:
+                outcome = pipeline.run(fresh)
+            finally:
+                with self._lock:
+                    if pipeline in self._pipelines:
+                        self._pipelines.remove(pipeline)
         except PipelineError as exc:
             self._emit(AutoEvent("failed", task, str(exc)))
         except Exception as exc:
