@@ -410,7 +410,9 @@ def _register_capture_routes(app: FastAPI, settings: Settings, store: Store) -> 
 
         with app.state.capture_lock:
             current: CaptureSession | None = app.state.capture
-            if current is not None and current.running:
+            # A closed browser may still be draining one download; that must not
+            # block starting a new capture.
+            if current is not None and current.running and not current.draining:
                 raise HTTPException(status_code=409, detail="已有捕获会话在运行，请先停止")
             session = CaptureSession(
                 settings,

@@ -239,16 +239,15 @@ def capture(  # noqa: PLR0913 - Typer 参数即 CLI 选项，不能合并为参�
         console.print("\n[yellow]正在停止监听…[/yellow][dim]（再按一次 Ctrl+C 立即退出）[/dim]")
         session.stop()
         try:
-            finished = session.wait(60)
+            # Wait for the whole video: closing the browser must not truncate a task.
+            finished = session.wait()
         except KeyboardInterrupt:
             # A second Ctrl+C means "stop waiting": segments on disk can resume.
             console.print("\n[yellow]再次中断，立即退出（已下载的分片保留）[/yellow]")
             session.cancel_downloads()
             raise typer.Exit(130) from None
         if not finished:
-            session.cancel_downloads()
-            session.wait(5)
-            console.print("[yellow]自动下载已取消；已下载的分片可续传。[/yellow]")
+            console.print("[yellow]自动下载未完成；已下载的分片可续传。[/yellow]")
     if session.state == "failed" and session.error:
         raise _fail(session.error)
 

@@ -164,6 +164,56 @@ def test_404_is_not_retried(server, settings, tmp_path: Path) -> None:
     assert server.state.count("/v/missing.mp4") == 1
 
 
+def test_403_is_retried_once(server, settings, tmp_path: Path) -> None:
+    server.state.add("/v/denied.mp4", PAYLOAD)
+    server.state.fail_next("/v/denied.mp4", 1, status=403)
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url("/v/denied.mp4"), tmp_path / "denied.mp4")
+
+    assert result.attempts == 2
+    assert server.state.count("/v/denied.mp4") == 2
+    assert (tmp_path / "denied.mp4").read_bytes() == PAYLOAD
+
+
+def test_403_still_fails_after_the_retry_budget(server, settings, tmp_path: Path) -> None:
+    server.state.add("/v/locked.mp4", PAYLOAD)
+    server.state.fail_next("/v/locked.mp4", 99, status=403)
+
+    with downloader(settings) as dl, pytest.raises(DownloadError) as info:
+        dl.download_file(server.url("/v/locked.mp4"), tmp_path / "locked.mp4")
+
+    assert info.value.status == 403
+    # One retry per downloader, then give up instead of hammering a dead token.
+    assert server.state.count("/v/locked.mp4") == 2
+
+
+def test_pacing_engages_after_a_burst_of_403(settings) -> None:
+    from vcatcher.download.client import (
+        _SLOW_AFTER_FORBIDDEN,
+        _SLOW_GAP,
+        _SLOW_RECOVER_AFTER,
+    )
+
+    with downloader(settings) as dl:
+        for _ in range(_SLOW_AFTER_FORBIDDEN):
+            dl._note_forbidden()
+        assert dl._slow is True
+
+        start = time.monotonic()
+        dl._pace()
+        dl._pace()
+        dl._pace()
+        assert time.monotonic() - start >= 1.5 * _SLOW_GAP
+
+        for _ in range(_SLOW_RECOVER_AFTER):
+            dl._note_success()
+        assert dl._slow is False
+        start = time.monotonic()
+        dl._pace()
+        assert time.monotonic() - start < _SLOW_GAP / 2
+
+
 def test_truncated_body_resumes_on_retry(server, settings, tmp_path: Path) -> None:
     server.state.add("/v/g.mp4", PAYLOAD)
     server.state.truncate_next("/v/g.mp4", 1500)

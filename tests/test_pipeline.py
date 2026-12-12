@@ -463,9 +463,9 @@ def test_denied_segments_suggest_recapturing(server, settings, store) -> None:
 
     message = str(info.value)
     assert "HTTP 403" in message
-    # Signed URLs that expired are not fixable by retrying; say what to do.
+    # A persistent 403 gets exactly one short retry, then the actionable hint.
     assert "vcatcher capture" in message
-    assert server.state.count("/deny/0.ts") == 1
+    assert server.state.count("/deny/0.ts") == 2
     stored = store.get_task(task.id)
     assert stored is not None
     assert stored.status is TaskStatus.FAILED

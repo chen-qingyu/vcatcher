@@ -27,10 +27,8 @@ logger = logging.getLogger("vcatcher.capture.session")
 
 PROBE_INTERVAL_SECONDS = 2.0
 _MAX_EVENTS = 500
-#: Give in-flight auto downloads this long to finish before aborting them.
-_AUTO_FINISH_TIMEOUT = 10.0
-#: Grace period for a cancelled transfer to unwind at its next chunk boundary.
-_AUTO_CANCEL_GRACE = 5.0
+#: While waiting for closing downloads, repeat their progress this often.
+_QUIET_PROGRESS_INTERVAL = 5.0
 
 
 @dataclass(slots=True)
@@ -130,8 +128,11 @@ class CaptureSession:
         self._lock = threading.Lock()
         #: Live loop context, kept so an interrupt can cancel auto downloads.
         self._ctx: Any = None
+        #: True once the loop is only finishing downloads; the window is closed.
+        self._draining = False
         #: After ``stop()`` the console must not keep printing download ticks.
         self._quiet_auto = False
+        self._last_quiet_emit = 0.0
         #: Wall-clock seconds spent starting the proxy and the browser.
         self._startup_cost: tuple[float, float] = (0.0, 0.0)
 
@@ -183,6 +184,11 @@ class CaptureSession:
     def running(self) -> bool:
         """Return whether the capture thread is still alive."""
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def draining(self) -> bool:
+        """Return whether the browser is closed and only downloads remain."""
+        return self._draining
 
     def auto_progress(self) -> dict[str, dict[str, Any]]:
         """Live auto-download progress, keyed by task id."""
@@ -609,7 +615,11 @@ class CaptureSession:
                     "bytes_total": None,
                 }
         if self._quiet_auto and kind == "auto-progress":
-            return
+            # Keep a slow heartbeat while waiting, so the wait does not look frozen.
+            now = time.monotonic()
+            if now - self._last_quiet_emit < _QUIET_PROGRESS_INTERVAL:
+                return
+            self._last_quiet_emit = now
         self._emit(kind, message, event.task, data)
 
     def _report_new(self, task: MediaTask, reported: set[str], auto: Any) -> None:
@@ -663,18 +673,17 @@ class CaptureSession:
 
     def _shutdown(self, proxy_session: Any, auto: Any) -> None:
         """Stop the proxy sidecar and wait for in-flight auto downloads."""
+        self._draining = True
         if proxy_session is not None:
             proxy_session.stop()
         if auto is None:
             return
         if auto.active:
-            self._emit("info", "等待自动下载完成…（已下载的分片可续传）")
-        remaining = auto.finish(timeout=_AUTO_FINISH_TIMEOUT)
-        if remaining:
-            # The process is shutting down: abort the transfers instead of leaving
-            # worker threads for the interpreter to join at exit.
-            auto.cancel()
-            remaining = auto.finish(timeout=_AUTO_CANCEL_GRACE)
+            self._emit("info", "等待自动下载完成…（关闭浏览器不影响下载；再按一次 Ctrl+C 可放弃）")
+        # One task is one video: let it finish instead of truncating the playlist.
+        # A second Ctrl+C still cancels, and the workers are daemons, so nothing
+        # blocks interpreter exit if the process really has to go.
+        remaining = auto.finish()
         if remaining:
             self._emit("warning", f"{remaining} 个自动下载未完成，可稍后单独下载")
 

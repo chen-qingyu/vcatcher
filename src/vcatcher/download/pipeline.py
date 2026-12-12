@@ -49,11 +49,12 @@ _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _LEVELS = {"INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
 LogCallback = Callable[[str, str], None]
 
-# Signed URLs (``?exp=…&sig=…``) and hotlink protection both surface as 401/403;
-# neither gets better by retrying, but re-capturing the page usually does.
+# Signed URLs, hotlink protection, per-session CDN tokens and rate limiting all
+# surface as 401/403, so the message must not claim a single cause.
 _ACCESS_HINT = (
-    "（HTTP {status}：服务器拒绝了请求，通常是签名/令牌已过期、链接已失效或需要登录。"
-    "重新运行 vcatcher capture 打开该页面，再用新任务下载即可。）"
+    "（HTTP {status}：服务器拒绝了请求。常见原因：链接或令牌已过期、站点校验防盗链、"
+    "关闭浏览器后会话失效，或请求过快被限速。已下载的分片会跳过，可先重试同一任务；"
+    "仍失败再重新运行 vcatcher capture 打开该页面。）"
 )
 
 

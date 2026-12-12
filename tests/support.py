@@ -27,6 +27,8 @@ class ServerState:
     files: dict[str, bytes] = field(default_factory=dict)
     # path -> number of remaining 500 responses
     failures: dict[str, int] = field(default_factory=dict)
+    # path -> status code used for those forced failures
+    failure_status: dict[str, int] = field(default_factory=dict)
     # path -> queued byte counts for truncated responses
     truncations: dict[str, list[int]] = field(default_factory=dict)
     # path -> status code returned instead of the body (401/403 hotlink blocks)
@@ -38,8 +40,9 @@ class ServerState:
         self.files[path] = data
         return path
 
-    def fail_next(self, path: str, times: int) -> None:
+    def fail_next(self, path: str, times: int, status: int = 500) -> None:
         self.failures[path] = times
+        self.failure_status[path] = status
 
     def truncate_next(self, path: str, at_bytes: int) -> None:
         self.truncations.setdefault(path, []).append(at_bytes)
@@ -77,7 +80,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         remaining_failures = state.failures.get(path, 0)
         if remaining_failures > 0:
             state.failures[path] = remaining_failures - 1
-            self._empty(500)
+            self._empty(state.failure_status.get(path, 500))
             return
 
         start, end = 0, len(data) - 1

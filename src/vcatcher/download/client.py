@@ -34,9 +34,22 @@ RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 _HTTP_OK = 200
 _HTTP_PARTIAL_CONTENT = 206
+#: Access-denied status: retried once, because CDNs also use it for throttling.
+_HTTP_FORBIDDEN = 403
 #: First status that means the server refused the request instead of answering it.
 _HTTP_ERROR_THRESHOLD = 400
 _HTTP_RANGE_NOT_SATISFIABLE = 416
+#: CDNs reject the odd burst request with 403; retry it once, briefly.
+_FORBIDDEN_RETRY_DELAY = 0.3
+#: Cap on those retries per downloader, so a dead token fails fast instead of
+#: doubling the request count of a 2000-segment playlist.
+_FORBIDDEN_RETRY_BUDGET = 12
+#: Consecutive 403s that mean "the CDN is throttling this batch", not one bad request.
+_SLOW_AFTER_FORBIDDEN = 3
+#: Seconds between requests while throttled.
+_SLOW_GAP = 0.25
+#: Consecutive successes that let us speed back up.
+_SLOW_RECOVER_AFTER = 5
 
 # Headers that must never be replayed: they would corrupt a fresh request.
 _DROP_HEADERS = frozenset(
@@ -182,11 +195,55 @@ class Downloader:
         )
         self._closed = False
         self._cancel = threading.Event()
+        self._forbidden_retries = 0
+        self._forbidden_lock = threading.Lock()
+        self._throttle_lock = threading.Lock()
+        self._forbidden_streak = 0
+        self._ok_streak = 0
+        self._slow = False
+        self._next_slot = 0.0
         self.bytes_done = 0
 
     def cancel(self) -> None:
         """Ask every in-flight transfer to stop at the next chunk boundary."""
         self._cancel.set()
+
+    def _claim_forbidden_retry(self) -> bool:
+        """Allow one short retry per 403, within a per-downloader budget."""
+        with self._forbidden_lock:
+            if self._forbidden_retries >= _FORBIDDEN_RETRY_BUDGET:
+                return False
+            self._forbidden_retries += 1
+            return True
+
+    def _note_forbidden(self) -> None:
+        """Count a 403 and start pacing when they come in bursts."""
+        with self._throttle_lock:
+            self._forbidden_streak += 1
+            self._ok_streak = 0
+            if not self._slow and self._forbidden_streak >= _SLOW_AFTER_FORBIDDEN:
+                self._slow = True
+                logger.info("服务器开始拒绝请求，临时降低下载频率")
+
+    def _note_success(self) -> None:
+        """Count a success and stop pacing once the CDN stops complaining."""
+        with self._throttle_lock:
+            self._ok_streak += 1
+            self._forbidden_streak = 0
+            if self._slow and self._ok_streak >= _SLOW_RECOVER_AFTER:
+                self._slow = False
+                logger.info("服务器恢复响应，下载频率恢复正常")
+
+    def _pace(self) -> None:
+        """Space requests out while throttled; a no-op at full speed."""
+        with self._throttle_lock:
+            if not self._slow:
+                return
+            now = time.monotonic()
+            wait = max(0.0, self._next_slot - now)
+            self._next_slot = max(now, self._next_slot) + _SLOW_GAP
+        if wait > 0:
+            time.sleep(wait)
 
     @property
     def cancelled(self) -> bool:
@@ -246,6 +303,7 @@ class Downloader:
         resumed_bytes = 0
         attempts = 0
         recovered = False
+        forbidden_retried = False
         while True:
             if self._cancel.is_set():
                 raise _CancelledError("已中断")
@@ -253,6 +311,7 @@ class Downloader:
             have = part.stat().st_size if part.exists() else 0
             if expected_total is not None and have >= expected_total:
                 return attempts, resumed_bytes, recovered
+            self._pace()
             try:
                 resumed_bytes = max(
                     resumed_bytes,
@@ -276,7 +335,24 @@ class Downloader:
                 logger.debug("retry %s in %.1fs: %s", url, delay, exc)
                 time.sleep(delay)
                 continue
+            except DownloadError as exc:
+                if self._retry_forbidden(exc, already_retried=forbidden_retried):
+                    forbidden_retried = True
+                    continue
+                raise
+            self._note_success()
             return attempts, resumed_bytes, recovered
+
+    def _retry_forbidden(self, exc: DownloadError, *, already_retried: bool) -> bool:
+        """Count a 403 and decide whether the caller should retry it once."""
+        if exc.status != _HTTP_FORBIDDEN:
+            return False
+        self._note_forbidden()
+        if already_retried or not self._claim_forbidden_retry():
+            return False
+        logger.debug("retrying 403 for %s", exc.url)
+        time.sleep(_FORBIDDEN_RETRY_DELAY)
+        return True
 
     def _stream_to_part(
         self,
@@ -412,6 +488,11 @@ class Downloader:
             raise
         finally:
             tracker.close()
+
+        # A cancelled batch stops mid-queue; the few segments that happened to fail
+        # before that are noise, and reporting them hides the real reason.
+        if self.cancelled:
+            raise _CancelledError("已中断")
 
         result.files.extend(target for _, target in targets if target.exists())
         if not result.ok:
