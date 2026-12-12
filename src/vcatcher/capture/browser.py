@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 BROWSER_CHANNELS = ("chromium", "chrome", "msedge")
 
+#: Injected before any page script: hides the CDP marker Chromium exposes.
+_STEALTH_SCRIPT = """Object.defineProperty(navigator, "webdriver", { get: () => false });"""
+
 
 class BrowserLaunchError(RuntimeError):
     """Raised when the browser cannot be started, with an actionable hint."""
@@ -70,7 +73,6 @@ def open_browser(options: BrowserOptions) -> Iterator[tuple[BrowserContext, Page
         "args": [
             f"--window-size={options.width},{options.height}",
             "--autoplay-policy=no-user-gesture-required",
-            "--disable-blink-features=AutomationControlled",
         ],
     }
     if options.channel != "chromium":
@@ -93,6 +95,10 @@ def open_browser(options: BrowserOptions) -> Iterator[tuple[BrowserContext, Page
         try:
             page = context.pages[0] if context.pages else context.new_page()
             page.set_default_timeout(15_000)
+            # Hide the automation marker from page scripts. Doing it here instead of
+            # with --disable-blink-features=AutomationControlled keeps the flag off the
+            # command line, where Edge shows an "unsupported flag" infobar for it.
+            context.add_init_script(script=_STEALTH_SCRIPT)
             yield context, page
         finally:
             with contextlib.suppress(PlaywrightError):
