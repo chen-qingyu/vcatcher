@@ -2,7 +2,7 @@
 name = "vcatcher"
 version = "1.0.0"
 description = "Video Catcher - local-only webpage video stream capture and archiving tool"
-readme = "README.md"
+readme = "readme.md"
 requires-python = ">=3.14"
 dependencies = [
     # Upper bounds are the next breaking release: `>=x.y,<x+1` for 1.0+, and
