@@ -40,7 +40,7 @@ upstream = "http://127.0.0.1:7897"
 concurrency = 4
 # 单个 HLS/DASH 任务同时下载几个分片；长视频调大更有效。
 segment_workers = 4
-# 单个请求的失败重试次数（只重试 408/429/5xx 与网络错误）。
+# 单个请求的失败重试次数（408/425/429/5xx 与网络错误；403 另有短重试与降速）。
 retries = 3
 # 限速，单位 KiB/s；0 = 不限速。
 rate_limit_kbps = 0
@@ -52,7 +52,7 @@ proxy = ""
 path = ""
 
 [panel]
-# 面板端口，重启面板生效（也可用 `vcatcher panel --port`）。
+# 面板端口，重启 `vcatcher` 生效。
 port = 8765
-# 启动面板时自动用默认浏览器打开页面。
+# 启动 `vcatcher` 时自动用默认浏览器打开面板页面。
 auto_open = true

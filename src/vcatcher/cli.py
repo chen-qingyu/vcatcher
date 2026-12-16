@@ -34,8 +34,9 @@ logger = logging.getLogger("vcatcher.cli")
 
 app = typer.Typer(
     name="vcatcher",
-    help="视频捕手 · 本地网页视频流捕获与归档工具（仅本机使用）",
-    no_args_is_help=True,
+    help="视频捕手 · 本地网页视频流捕获与归档工具（仅本机使用）；不带子命令时启动本地面板",
+    no_args_is_help=False,
+    invoke_without_command=True,
     add_completion=False,
     rich_markup_mode="rich",
 )
@@ -95,12 +96,15 @@ def main(
     ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="输出调试日志")] = False,
 ) -> None:
-    """Load global settings from the config file into the command context."""
+    """Load settings, or open the local panel when no subcommand is given."""
     try:
         settings = load_settings(config_path)
     except ConfigError as exc:
         raise _fail(f"配置文件有误：{exc}") from exc
     ctx.obj = AppContext(settings=settings, verbose=verbose)
+    # The panel is the main entry point; ``vcatcher --help`` still lists commands.
+    if ctx.invoked_subcommand is None:
+        _run_panel(ctx)
 
 
 @app.command("version")
@@ -455,29 +459,23 @@ def _download_one(
     console.print(f"[green]已保存[/green] {outcome.output}  [dim]{human_size(outcome.bytes)}[/dim]")
 
 
-@app.command()
-def panel(
-    ctx: typer.Context,
-    port: Annotated[int | None, typer.Option("--port", "-p", help="面板端口，默认取配置")] = None,
-    no_browser: Annotated[bool, typer.Option("--no-browser", help="不自动打开浏览器")] = False,
-    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="输出调试日志")] = False,
-) -> None:
-    """启动 localhost 本地网页面板（仅本机可访问）。"""
+def _run_panel(ctx: typer.Context) -> None:
+    """Serve the panel until interrupted, then report startup failures."""
     from .panel.app import serve
 
     app_ctx = _app_ctx(ctx)
     app_ctx.bootstrap()
-    if verbose:
-        setup_logging(app_ctx.settings, verbose=True, log_file=app_ctx.log_file)
     settings = app_ctx.settings
-    listen_port = port or settings.panel.port
+    listen_port = settings.panel.port
     console.print(
         f"[cyan]面板启动中[/cyan] http://{PANEL_HOST}:{listen_port}/  [dim]仅本机可访问 · Ctrl+C 停止[/dim]"
     )
     try:
-        serve(settings, app_ctx.store, port=listen_port, open_browser=not no_browser)
+        serve(settings, app_ctx.store, port=listen_port, open_browser=settings.panel.auto_open)
     except OSError as exc:
-        raise _fail(f"端口 {listen_port} 无法监听：{exc}（用 --port 换一个端口）") from None
+        raise _fail(
+            f"端口 {listen_port} 无法监听：{exc}（用 `vcatcher config set panel.port` 换一个端口）"
+        ) from None
     except KeyboardInterrupt:
         console.print("\n[yellow]面板已停止[/yellow]")
 

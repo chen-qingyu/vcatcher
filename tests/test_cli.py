@@ -17,8 +17,23 @@ runner = CliRunner()
 def test_help_and_version(home: Path) -> None:  # noqa: ARG001 - requests the isolated env
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command in ("capture", "download", "list", "show", "clean", "config", "doctor"):
+    for command in ("capture", "download", "list", "show", "clean", "config", "doctor", "version"):
         assert command in result.output
+
+
+def test_no_args_launches_the_panel(home: Path, monkeypatch) -> None:  # noqa: ARG001 - isolated env
+    calls: list[tuple[int | None, bool | None]] = []
+
+    def fake_serve(_settings, _store, *, port=None, open_browser=None) -> None:
+        calls.append((port, open_browser))
+
+    monkeypatch.setattr("vcatcher.panel.app.serve", fake_serve)
+
+    result = runner.invoke(app, [])
+
+    assert result.exit_code == 0, result.output
+    assert calls == [(8765, True)]
+    assert "http://127.0.0.1:8765/" in result.output
 
 
 def test_download_stops_cleanly_on_interrupt(home: Path, store, monkeypatch) -> None:  # noqa: ARG001

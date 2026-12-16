@@ -184,7 +184,7 @@ SETTING_HELP: dict[str, str] = {
     ),
     "download.concurrency": "同时下载几个任务。",
     "download.segment_workers": "单个 HLS/DASH 任务同时下载几个分片；长视频调大更有效。",
-    "download.retries": "单个请求的失败重试次数（只重试 408/429/5xx 与网络错误）。",
+    "download.retries": "单个请求的失败重试次数（408/425/429/5xx 与网络错误；403 另有短重试与降速）。",
     "download.rate_limit_kbps": "限速，单位 KiB/s；0 = 不限速。",
     "download.proxy": "下载走哪个代理。留空 = 直连（抓包时复用实际生效的上游）。",
     "ffmpeg.path": "ffmpeg 可执行文件路径，留空 = 从 PATH 查找。",
