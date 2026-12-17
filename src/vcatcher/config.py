@@ -9,13 +9,17 @@ Resolution order for the config file:
     3. platform default home (see :func:`_default_home`)
 """
 
+import contextlib
 import copy
 import os
 import sys
+import tempfile
+import threading
 import tomllib
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import tomli_w
 
@@ -89,6 +93,9 @@ def upstream_mode(upstream: str) -> str:
 
 class ConfigError(ValueError):
     """config.toml holds a key we do not know, or a value of the wrong type."""
+
+
+_CONFIG_LOCK = threading.RLock()
 
 
 @dataclass
@@ -301,8 +308,20 @@ def save_settings(settings: Settings, path: Path | str | None = None) -> Path:
         else (settings.config_path or _default_home() / "config.toml")
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("wb") as fh:
-        tomli_w.dump(_to_dict(settings), fh)
+    with _CONFIG_LOCK:
+        # Never truncate the only good config in place: a crash or disk error
+        # mid-write must leave the previous file intact.
+        fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                tomli_w.dump(_to_dict(settings), fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            Path(temporary).replace(target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                Path(temporary).unlink()
+            raise
     return target
 
 
@@ -312,11 +331,12 @@ def reload_settings(settings: Settings) -> Settings:
     The store, the panel and every running job hold this same object, so the
     values are copied in place instead of replacing it.
     """
-    fresh = load_settings(settings.config_path)
-    for attribute in fields(settings):
-        if attribute.name in {"home", "config_path"}:
-            continue
-        setattr(settings, attribute.name, copy.deepcopy(getattr(fresh, attribute.name)))
+    with _CONFIG_LOCK:
+        fresh = load_settings(settings.config_path)
+        for attribute in fields(settings):
+            if attribute.name in {"home", "config_path"}:
+                continue
+            setattr(settings, attribute.name, copy.deepcopy(getattr(fresh, attribute.name)))
     return settings
 
 
@@ -360,14 +380,55 @@ def _merge_scalar(target: Any, key: str, path: str, current: Any, value: Any) ->
         pass
     else:
         raise ConfigError(f"配置项 {path} 的值类型不正确")
+    _validate_value(path, value)
     setattr(target, key, value)
+
+
+_MAX_PORT = 65535
+_BOUNDED_INTS = {
+    "panel.port": (1, _MAX_PORT),
+    "download.concurrency": (1, None),
+    "download.segment_workers": (1, None),
+    "download.retries": (0, None),
+    "download.rate_limit_kbps": (0, None),
+}
+_NON_NEGATIVE_FLOATS = {
+    "capture.listen_seconds": 0.0,
+    "capture.auto_download_min_seconds": 0.0,
+    "capture.auto_download_min_size_mb": 0.0,
+}
+
+
+def _validate_value(path: str, value: Any) -> None:
+    """Reject values that would break a running component after a reload."""
+    if path in _BOUNDED_INTS:
+        low, high = _BOUNDED_INTS[path]
+        if value < low or (high is not None and value > high):
+            limit = f"{low}–{high}" if high is not None else f"≥{low}"
+            raise ConfigError(f"配置项 {path} 超出允许范围（{limit}）：{value!r}")
+    if path in _NON_NEGATIVE_FLOATS:
+        limit = _NON_NEGATIVE_FLOATS[path]
+        if value < limit or (path == "capture.listen_seconds" and value == 0):
+            raise ConfigError(f"配置项 {path} 超出允许范围：{value!r}")
+    if path == "capture.channel" and value not in {"chromium", "chrome", "msedge"}:
+        raise ConfigError(f"配置项 {path} 只支持 chromium / chrome / msedge：{value!r}")
+    if path in {"capture.proxy.upstream", "download.proxy"} and value:
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except ValueError as exc:
+            raise ConfigError(f"配置项 {path} 不是有效代理地址：{exc}") from exc
+        if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"} or not parsed.hostname:
+            raise ConfigError(f"配置项 {path} 不是有效代理地址：{value!r}")
+        if port is not None and not 1 <= port <= _MAX_PORT:
+            raise ConfigError(f"配置项 {path} 端口超出范围：{value!r}")
 
 
 # A dotted path needs at least a section and a field name.
 _MIN_DOTTED_PARTS = 2
 
 
-def set_value(settings: Settings, dotted: str, raw: str) -> Any:
+def set_value(settings: Settings, dotted: str, raw: str) -> Any:  # noqa: C901 - one branch per field type
     """Set a value by dotted path using the existing field type for coercion."""
     parts = dotted.split(".")
     if len(parts) < _MIN_DOTTED_PARTS:
@@ -382,6 +443,8 @@ def set_value(settings: Settings, dotted: str, raw: str) -> Any:
         raise KeyError(dotted)
 
     current = getattr(parent, leaf)
+    if is_dataclass(current):
+        raise ValueError(f"{dotted} 是一个配置分组，不能直接赋值")
     if isinstance(current, bool):
         lowered = raw.strip().lower()
         if lowered not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
@@ -395,5 +458,9 @@ def set_value(settings: Settings, dotted: str, raw: str) -> Any:
         value = [item.strip() for item in raw.split(",") if item.strip()]
     else:
         value = raw
+    try:
+        _validate_value(dotted, value)
+    except ConfigError as exc:
+        raise ValueError(str(exc)) from exc
     setattr(parent, leaf, value)
     return value

@@ -30,6 +30,10 @@ class FFmpegError(RuntimeError):
     """ffmpeg/ffprobe is missing, timed out or exited non-zero."""
 
 
+class FFprobeUnavailableError(FFmpegError):
+    """ffprobe is not installed, so output validation has to be skipped."""
+
+
 @dataclass(slots=True)
 class MediaInfo:
     """What ffprobe reported about one media file."""
@@ -76,7 +80,7 @@ def _find_ffprobe(configured_ffmpeg: str = "") -> str:
             return str(sibling)
     found = shutil.which("ffprobe")
     if not found:
-        raise FFmpegError("未找到 ffprobe（通常与 ffmpeg 一起安装）")
+        raise FFprobeUnavailableError("未找到 ffprobe（通常与 ffmpeg 一起安装）")
     return found
 
 

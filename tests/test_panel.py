@@ -15,13 +15,19 @@ AUTH = {"X-Vcatcher-Token": TOKEN}
 
 CAPTURE_PAGE = """<!doctype html><meta charset="utf-8"><title>面板捕获页</title>
 <body><script>
-setTimeout(() => {
-  const video = document.createElement("video");
-  video.src = "sample.mp4";
-  video.muted = true;
-  video.autoplay = true;
-  document.body.append(video);
-}, 2500);
+setInterval(async () => {
+  if (window.__sampleStarted) return;
+  try {
+    const response = await fetch("go", {cache: "no-store"});
+    if (!response.ok || window.__sampleStarted) return;
+    window.__sampleStarted = true;
+    const video = document.createElement("video");
+    video.src = "sample.mp4";
+    video.muted = true;
+    video.autoplay = true;
+    document.body.append(video);
+  } catch (error) {}
+}, 100);
 </script></body>"""
 
 
@@ -49,11 +55,46 @@ def wait_for_job(client: TestClient, task_id: str, timeout: float = 60.0) -> dic
     raise AssertionError(f"任务 {task_id} 未在 {timeout:.0f}s 内结束：{job}")
 
 
+def wait_for_capture(client: TestClient, predicate, timeout: float = 30.0) -> dict:
+    """Poll the capture snapshot until a synchronized condition is true."""
+    deadline = time.monotonic() + timeout
+    snapshot: dict | None = None
+    while time.monotonic() < deadline:
+        snapshot = client.get("/api/capture").json()["capture"]
+        if predicate(snapshot):
+            return snapshot
+        time.sleep(0.05)
+    raise AssertionError(f"捕获会话未在 {timeout:.0f}s 内达到条件：{snapshot}")
+
+
 def test_index_embeds_token(client: TestClient) -> None:
     response = client.get("/")
     assert response.status_code == 200
     assert TOKEN in response.text
     assert "clearIgnored" in response.text
+
+
+def test_foreign_host_header_is_rejected_for_reads_and_writes(client: TestClient, store) -> None:
+    task = add_task(store, "https://cdn.example/host-test.mp4")
+    evil = {"Host": "evil.example:8765"}
+
+    assert client.get("/", headers=evil).status_code == 403
+    assert client.get("/api/tasks", headers=evil).status_code == 403
+    assert client.delete(f"/api/tasks/{task.id}", headers={**AUTH, **evil}).status_code == 403
+    assert store.get_task(task.id) is not None
+
+    local = {"Host": "127.0.0.1:8765"}
+    assert client.get("/", headers=local).status_code == 200
+    assert client.get("/api/tasks", headers=local).status_code == 200
+
+
+def test_non_ascii_token_is_rejected_without_server_error(client: TestClient) -> None:
+    response = client.post(
+        "/api/config",
+        headers={b"X-Vcatcher-Token": "无效令牌".encode()},
+        json={"path": "panel.port", "value": "8765"},
+    )
+    assert response.status_code == 403
 
 
 def test_task_list_and_counts(client: TestClient, store) -> None:
@@ -324,10 +365,11 @@ def test_capture_session_opens_browser_then_arms(client: TestClient, tmp_path: P
         # A second session must not start while the first is alive.
         assert client.post("/api/capture", headers=AUTH, json=payload).status_code == 409
 
-        # Browser only: the page is open and its media request happens at ~2.5s,
-        # but nothing may be recorded until the session is armed.
-        time.sleep(2.6)
-        snapshot = client.get("/api/capture").json()["capture"]
+        # Browser only: wait for the page to be ready, but do not signal the
+        # page to request media until the session has armed its sniffers.
+        snapshot = wait_for_capture(
+            client, lambda current: any("浏览器已打开" in e["message"] for e in current["events"])
+        )
         assert snapshot["armed"] is False
         assert snapshot["task_ids"] == []
         assert any("浏览器已打开" in event["message"] for event in snapshot["events"])
@@ -336,12 +378,16 @@ def test_capture_session_opens_browser_then_arms(client: TestClient, tmp_path: P
         assert armed.status_code == 200, armed.text
         assert armed.json()["capture"]["armed"] is True
 
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            snapshot = client.get("/api/capture").json()["capture"]
-            if snapshot["task_ids"]:
-                break
-            time.sleep(0.3)
+        # "已开始识别" is emitted only after the CDP sniffer is attached.
+        snapshot = wait_for_capture(
+            client,
+            lambda current: any("已开始识别" in e["message"] for e in current["events"]),
+            timeout=15.0,
+        )
+        assert any("已开始识别" in event["message"] for event in snapshot["events"])
+        (root / "go").write_text("1", encoding="utf-8")
+
+        snapshot = wait_for_capture(client, lambda current: bool(current["task_ids"]), timeout=60.0)
 
         assert snapshot["armed"] is True
         assert snapshot["task_ids"], snapshot["events"]
@@ -349,12 +395,7 @@ def test_capture_session_opens_browser_then_arms(client: TestClient, tmp_path: P
         assert client.get("/api/health").json()["capturing"] is True
         assert client.post("/api/capture/stop", headers=AUTH).json() == {"stopped": True}
 
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            snapshot = client.get("/api/capture").json()["capture"]
-            if snapshot["state"] != "running":
-                break
-            time.sleep(0.2)
+        snapshot = wait_for_capture(client, lambda current: current["state"] != "running", timeout=60.0)
 
     assert snapshot is not None
     assert snapshot["state"] == "finished"
@@ -412,6 +453,15 @@ def test_config_get_and_set(client: TestClient, settings) -> None:
         ).status_code
         == 400
     )
+    group = client.post("/api/config", headers=AUTH, json={"path": "capture.proxy", "value": "nope"})
+    assert group.status_code == 400
+    assert settings.capture.proxy.enabled is False
+    assert client.get("/api/config").status_code == 200
+    assert (
+        client.post("/api/config", headers=AUTH, json={"path": "panel.port", "value": "70000"}).status_code
+        == 400
+    )
+    assert settings.panel.port == 8765
 
 
 def test_config_reload_rereads_the_file(client: TestClient, settings) -> None:

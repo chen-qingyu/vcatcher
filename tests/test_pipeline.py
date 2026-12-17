@@ -23,7 +23,12 @@ from vcatcher.download.ffmpeg import (
     probe,
     remux,
 )
-from vcatcher.download.pipeline import PipelineError, TaskPipeline, _safe_filename
+from vcatcher.download.pipeline import (
+    PipelineError,
+    TaskPipeline,
+    _safe_filename,
+    recover_interrupted_tasks,
+)
 from vcatcher.download.progress import ProgressEvent
 from vcatcher.models import MediaKind, MediaTask, Segment, TaskStatus
 
@@ -155,6 +160,17 @@ def test_hls_segments_are_merged_into_mp4(media_assets: Assets, server, settings
     # keep_segments defaults to False: the workspace goes away after a merge.
     assert outcome.work_dir is None
     assert not (settings.work_dir / task.id).exists()
+
+
+def test_init_map_range_is_forwarded_to_downloader() -> None:
+    task = make_task(
+        "https://cdn.example.com/index.m3u8",
+        MediaKind.HLS,
+        extra={"init_url": "https://cdn.example.com/media.mp4", "init_range": [100, 199]},
+    )
+    init = TaskPipeline._init_segment(task)
+    assert init is not None
+    assert init.byte_range == (100, 199)
 
 
 def test_dash_like_video_plus_audio_is_muxed(media_assets: Assets, server, settings, store) -> None:
@@ -310,6 +326,42 @@ def test_failed_segment_marks_task_failed(media_assets: Assets, server, settings
     assert any("失败" in entry["message"] for entry in store.logs(task.id))
 
 
+def test_unparseable_output_marks_task_failed(server, settings, store) -> None:
+    server.state.add("/bad/not-video.mp4", b"<html>this is not a video</html>")
+    task = make_task(server.url("/bad/not-video.mp4"), MediaKind.MP4, title="坏文件")
+    store.upsert_task(task)
+
+    with pytest.raises(PipelineError) as info:
+        TaskPipeline(store, settings).run(task)
+
+    assert "校验失败" in str(info.value)
+    stored = store.get_task(task.id)
+    assert stored is not None
+    assert stored.status is TaskStatus.FAILED
+    assert stored.output_path == ""
+
+
+def test_unexpected_pipeline_error_does_not_leave_downloading_status(
+    media_assets: Assets, server, settings, store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.state.add("/unexpected/clip.mp4", media_assets.clip.read_bytes())
+    task = make_task(server.url("/unexpected/clip.mp4"), MediaKind.MP4, title="意外错误")
+    store.upsert_task(task)
+
+    def crash(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("unexpected pipeline boom")
+
+    monkeypatch.setattr(TaskPipeline, "_verify", crash)
+    with pytest.raises(PipelineError) as info:
+        TaskPipeline(store, settings).run(task)
+
+    assert "内部错误" in str(info.value)
+    stored = store.get_task(task.id)
+    assert stored is not None
+    assert stored.status is TaskStatus.FAILED
+    assert "unexpected pipeline boom" in stored.error
+
+
 def test_auto_download_takes_one_candidate_per_page(media_assets: Assets, server, settings, store) -> None:
     payload = media_assets.clip.read_bytes()
     server.state.add("/auto/small.mp4", payload)
@@ -446,6 +498,26 @@ def test_cleanup_removes_only_orphan_work_dirs(store, settings) -> None:
     # An in-flight download is never deleted, even with --all.
     sweep = build_plan(settings, store, everything=True)
     assert work / active.id not in [entry.path for entry in sweep.remove]
+
+
+def test_recover_interrupted_tasks_only_resets_tasks_without_a_live_lock(store, settings) -> None:
+    orphan = make_task("https://site.example/orphan.m3u8", MediaKind.HLS, title="被中断")
+    live = make_task("https://site.example/live.m3u8", MediaKind.HLS, title="正在下载")
+    store.upsert_task(orphan)
+    store.upsert_task(live)
+    store.update_status(orphan.id, TaskStatus.DOWNLOADING)
+    store.update_status(live.id, TaskStatus.MERGING)
+
+    with pipeline_module._task_lock(live.id, settings.home / "locks"):
+        assert recover_interrupted_tasks(store, settings) == [orphan.id]
+        assert store.get_task(orphan.id).status is TaskStatus.READY  # type: ignore[union-attr]
+        assert store.get_task(live.id).status is TaskStatus.MERGING  # type: ignore[union-attr]
+
+    assert recover_interrupted_tasks(store, settings) == [live.id]
+    stored = store.get_task(live.id)
+    assert stored is not None and stored.status is TaskStatus.READY
+    assert "可续传" in stored.error
+    assert any("中断" in entry["message"] for entry in store.logs(live.id))
 
 
 def test_denied_segments_suggest_recapturing(server, settings, store) -> None:

@@ -13,6 +13,7 @@ from ..config import DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT, Settings
 from ..media.classify import MANIFEST_KINDS, looks_like_segment
 from ..media.dash import ManifestError, parse_manifest, select_representation
 from ..media.hls import PlaylistError, parse_playlist, select_variant
+from ..media.wrapped import unwrap_png
 from ..models import MediaKind, MediaTask, TaskStatus, human_size, make_task_id
 from .proxy import resolve_download_proxy
 
@@ -50,6 +51,9 @@ class ManifestFetcher:
         ) as client:
             response = client.get(url)
             response.raise_for_status()
+            decoded = unwrap_png(response.content)
+            if decoded is not None:
+                return decoded.decode("utf-8-sig")
             return response.text
 
 
@@ -109,7 +113,9 @@ class MediaDetector:
         # DRM can be detected before any task exists for a page.
         self._drm_pages: dict[str, list[str]] = {}
         # Likewise the player's duration, which auto-download uses as a filter.
-        self._page_durations: dict[str, float] = {}
+        # Only durations measured from the element actually playing that URL
+        # are attributable; a page-level number also matches ad creatives.
+        self._url_durations: dict[str, float] = {}
         self._probe_seen: set[tuple[str, str]] = set()
 
     def handle(self, obs: MediaObservation) -> MediaTask | None:
@@ -285,8 +291,11 @@ class MediaDetector:
 
         task.segments = media.segments
         task.size_bytes = None
+        task.extra.pop("init_range", None)
         if media.init_segment is not None:
             task.extra["init_url"] = media.init_segment.url
+            if media.init_segment.byte_range is not None:
+                task.extra["init_range"] = list(media.init_segment.byte_range)
         task.extra["hls"] = {
             "target_duration": media.target_duration,
             "media_sequence": media.media_sequence,
@@ -420,20 +429,27 @@ class MediaDetector:
 
     def _record_duration(self, page_url: str, snapshot: ProbeSnapshot) -> list[MediaTask]:
         """Remember what the player says the media is long (used by auto-download)."""
-        playable = max((element.duration or 0.0 for element in snapshot.elements), default=0.0)
-        if playable < 1:
+        measured: dict[str, float] = {}
+        for element in snapshot.elements:
+            url = element.active_url
+            duration = element.duration or 0.0
+            if not url or url.startswith("blob:") or duration < 1:
+                continue
+            measured[url] = max(measured.get(url, 0.0), round(duration, 3))
+        if not measured:
             return []
-        self._page_durations[page_url] = round(playable, 3)
+        self._url_durations.update(measured)
         touched: list[MediaTask] = []
         for task in self._page_tasks(page_url):
-            if self._apply_duration(task):
+            if self._apply_duration(task, measured.get(task.url)):
                 self.store.upsert_task(task)
                 touched.append(task)
         return touched
 
-    def _apply_duration(self, task: MediaTask) -> bool:
-        duration = self._page_durations.get(task.page_url)
-        if not duration or task.kind is MediaKind.BLOB or task.extra.get("probe_duration"):
+    def _apply_duration(self, task: MediaTask, duration: float | None = None) -> bool:
+        if duration is None:
+            duration = self._url_durations.get(task.url)
+        if not duration or task.kind is MediaKind.BLOB:
             return False
         # A playlist already knows its own length; the page element describes
         # the main video, which is usually not the 6-second ad manifest.
@@ -444,7 +460,9 @@ class MediaDetector:
         # thresholds and shows up as a full-length video in the panel.
         if task.size_bytes and task.size_bytes < _AD_SIZE_BYTES and duration > _AD_DURATION_SECONDS:
             return False
-        task.extra["probe_duration"] = duration
+        if task.extra.get("probe_duration") == duration:
+            return False
+        task.extra["probe_duration"] = round(duration, 3)
         return True
 
     def _upsert_mse_task(

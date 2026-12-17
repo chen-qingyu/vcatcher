@@ -358,7 +358,10 @@ def _timeline_entries(
         if repeat >= 0:
             count = repeat + 1
         elif period_units is not None:
-            count = max(0, (period_units - current_time) // duration)
+            # r="-1" repeats until the end of the Period. The final segment
+            # may extend past that boundary, so round up rather than down.
+            remaining = period_units - current_time
+            count = max(0, (remaining + duration - 1) // duration)
         else:
             count = 1
         for _ in range(count):

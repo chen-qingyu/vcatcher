@@ -13,6 +13,7 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -39,6 +40,7 @@ logger = logging.getLogger("vcatcher.panel")
 
 # ``testclient`` is what Starlette's TestClient reports as the peer address.
 _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
 # Not a credential: the real token is generated per run and injected into the page.
 _TOKEN_PLACEHOLDER = "__VCATCHER_TOKEN__"  # noqa: S105
 _INDEX = Path(__file__).with_name("index.html")
@@ -146,16 +148,27 @@ class DeleteTasksRequest(BaseModel):
 
 
 def _require_local(request: Request) -> None:
-    """Reject any client that is not on the loopback interface."""
+    """Reject non-loopback peers and foreign Host headers (DNS rebinding)."""
     peer = request.client.host if request.client else ""
     if peer not in _LOCAL_HOSTS:
         raise HTTPException(status_code=403, detail="面板仅允许本机访问")
+    raw_host = request.headers.get("host", "")
+    try:
+        hostname = (urlsplit(f"//{raw_host}").hostname or "").rstrip(".").lower()
+    except ValueError:
+        hostname = ""
+    allowed = _LOCAL_HOSTNAMES | ({"testserver"} if peer == "testclient" else set())
+    if hostname not in allowed:
+        raise HTTPException(status_code=403, detail="面板只接受本机 Host 访问")
 
 
 def _require_token(request: Request, x_vcatcher_token: str = Header(default="")) -> None:
     """Refuse a mutating call without the per-process panel token."""
     expected = request.app.state.token
-    if not x_vcatcher_token or not secrets.compare_digest(x_vcatcher_token, expected):
+    # compare_digest raises TypeError for non-ASCII str values; compare bytes.
+    if not x_vcatcher_token or not secrets.compare_digest(
+        x_vcatcher_token.encode("utf-8"), expected.encode("utf-8")
+    ):
         raise HTTPException(status_code=403, detail="缺少或无效的本地令牌")
 
 
@@ -700,6 +713,9 @@ def serve(
     url = f"http://{host}:{listen_port}/"
 
     app = create_app(settings, store)
+    from ..download.pipeline import recover_interrupted_tasks
+
+    recover_interrupted_tasks(store, settings)
     if should_open:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host=host, port=listen_port, log_level="warning")

@@ -29,6 +29,7 @@ from ..models import (
 from .client import Downloader, DownloadError, SegmentResult, _CancelledError
 from .ffmpeg import (
     FFmpegError,
+    FFprobeUnavailableError,
     MediaInfo,
     concat_demuxer,
     find_ffmpeg,
@@ -118,6 +119,27 @@ def _task_lock(task_id: str, lock_dir: Path) -> Iterable[None]:
             handle.close()
         with _ACTIVE_LOCK:
             _ACTIVE.discard(task_id)
+
+
+def recover_interrupted_tasks(store: Store, settings: Settings) -> list[str]:
+    """Make tasks left downloading by a dead process resumable again.
+
+    The per-task lock is the source of truth: if it can be acquired, no live
+    process is still writing that task. A kill or power loss otherwise leaves
+    the row in DOWNLOADING/MERGING forever, blocking delete and auto retry.
+    """
+    recovered: list[str] = []
+    for status in (TaskStatus.DOWNLOADING, TaskStatus.MERGING):
+        for task in store.list_tasks(status=status, limit=100_000):
+            try:
+                with _task_lock(task.id, settings.home / "locks"):
+                    message = "上次下载被中断，已恢复为可续传"
+                    store.update_status(task.id, TaskStatus.READY, error=message)
+                    store.add_log(task.id, message, "WARNING")
+                    recovered.append(task.id)
+            except PipelineError:
+                continue  # genuinely being written by another live process/thread
+    return recovered
 
 
 @dataclass(slots=True)
@@ -249,6 +271,16 @@ class TaskPipeline:
             self.store.update_status(task.id, TaskStatus.READY, error=task.error)
             self._log(task, task.error, "WARNING")
             raise PipelineError(task.error) from None
+        except Exception as exc:
+            # A bug or an unclassified dependency error must not leave the task
+            # stuck in "downloading" forever. Persist a failed state first.
+            message = f"内部错误（{type(exc).__name__}）：{exc}"
+            logger.exception("pipeline crashed for %s", task.id)
+            task.status = TaskStatus.FAILED
+            task.error = message
+            self.store.update_status(task.id, TaskStatus.FAILED, error=message)
+            self._log(task, f"失败：{message}", "ERROR")
+            raise PipelineError(message) from exc
 
         task.status = TaskStatus.COMPLETED
         task.error = ""
@@ -565,7 +597,16 @@ class TaskPipeline:
     @staticmethod
     def _init_segment(task: MediaTask) -> Segment | None:
         init_url = task.extra.get("init_url")
-        return Segment(idx=-1, url=str(init_url)) if init_url else None
+        if not init_url:
+            return None
+        raw_range = task.extra.get("init_range")
+        byte_range: tuple[int, int] | None = None
+        if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:  # noqa: PLR2004 - start,end
+            try:
+                byte_range = (int(raw_range[0]), int(raw_range[1]))
+            except TypeError, ValueError:
+                byte_range = None
+        return Segment(idx=-1, url=str(init_url), byte_range=byte_range)
 
     @staticmethod
     def _uses_aes128(segments: list[Segment]) -> bool:
@@ -603,10 +644,18 @@ class TaskPipeline:
             raise PipelineError(f"输出文件为空：{path}")
         try:
             exe = find_ffmpeg(self.settings.ffmpeg.path)
-            info = probe(exe, path)
         except FFmpegError as exc:
             self._log(task, f"跳过校验（{exc}）", "WARNING")
             return
+        try:
+            info = probe(exe, path)
+        except FFprobeUnavailableError as exc:
+            self._log(task, f"跳过校验（{exc}）", "WARNING")
+            return
+        except FFmpegError as exc:
+            # ffprobe exists and ran: a parse failure means the file is not
+            # playable media (for example an HTML error page saved as .mp4).
+            raise PipelineError(f"输出文件校验失败：{exc}") from exc
         task.extra["media_info"] = {
             "duration": info.duration,
             "video_codec": info.video_codec,

@@ -76,6 +76,10 @@ _SEGMENT_EXTENSIONS = frozenset({".ts", ".m4s", ".m4v", ".aac", ".m4a", ".cmfv",
 _MP4_SEGMENT_HINTS = re.compile(
     r"(?:^|[._-])(?:init|seg|frag|chunk|h264|h265|hevc|av1)(?:[._-]|$)", re.IGNORECASE
 )
+# Shaka is given an extension-less endpoint here; its response is an
+# ``image/png`` whose roUd chunk contains the M3U8. The optional ``kind``
+# query selects a thumbnail VTT on the same path and is not a video manifest.
+_WRAPPED_HLS_ENDPOINT = re.compile(r"/api/hls/[^/]+/?$")
 
 
 def normalize_mime(mime: str | None) -> str:
@@ -99,7 +103,8 @@ def url_path_extension(url: str) -> str:
 
 def classify_url(url: str, mime: str | None = None) -> MediaKind | None:
     """Best-effort media kind for a request URL, or ``None`` if irrelevant."""
-    scheme = urlsplit(url).scheme.lower()
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
     if scheme in {"blob", "data"}:
         return _classify_scheme(scheme, mime)
 
@@ -107,6 +112,8 @@ def classify_url(url: str, mime: str | None = None) -> MediaKind | None:
     manifest_kind = _manifest_kind(ext)
     if manifest_kind is not None:
         return manifest_kind
+    if _WRAPPED_HLS_ENDPOINT.search(parts.path) and "kind=thumbs" not in parts.query:
+        return MediaKind.HLS
 
     return _kind_from_mime_or_ext(normalize_mime(mime), ext)
 

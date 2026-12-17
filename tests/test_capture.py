@@ -524,6 +524,44 @@ def test_page_duration_is_not_applied_to_ads_or_playlists(store, settings) -> No
     assert "probe_duration" not in store.get_task(playlist.id).extra  # type: ignore[union-attr]
 
 
+def test_page_duration_is_bound_to_the_element_url_and_can_update(store, settings) -> None:
+    detector = MediaDetector(store, settings, fetcher=FakeFetcher())
+    ad = detector.handle(observation("https://cdn.example.com/v/ad.mp4", MediaKind.MP4))
+    movie = detector.handle(observation("https://cdn.example.com/v/movie.mp4", MediaKind.MP4))
+    assert ad is not None and movie is not None
+
+    first = _from_payload({"elements": [{"tag": "video", "src": movie.url, "duration": 7119.0}]})
+    assert first is not None
+    detector.ingest_probe(first, movie.page_url)
+    assert "probe_duration" not in store.get_task(ad.id).extra  # type: ignore[union-attr]
+    assert store.get_task(movie.id).extra["probe_duration"] == 7119.0  # type: ignore[union-attr]
+
+    # The player can revise duration after metadata loads; the latest value wins.
+    later = _from_payload({"elements": [{"tag": "video", "src": movie.url, "duration": 7250.5}]})
+    assert later is not None
+    detector.ingest_probe(later, movie.page_url)
+    assert store.get_task(movie.id).extra["probe_duration"] == 7250.5  # type: ignore[union-attr]
+    assert "probe_duration" not in store.get_task(ad.id).extra  # type: ignore[union-attr]
+
+
+def test_hls_init_map_byte_range_is_preserved(store, settings) -> None:
+    manifest = """#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="media.mp4",BYTERANGE="720@0"
+#EXTINF:4,
+seg1.m4s
+#EXT-X-ENDLIST
+"""
+    fetcher = FakeFetcher({"https://cdn.example.com/v/index.m3u8": manifest})
+    detector = MediaDetector(store, settings, fetcher=fetcher)
+    task = detector.handle(observation("https://cdn.example.com/v/index.m3u8", MediaKind.HLS))
+
+    assert task is not None
+    assert task.extra["init_url"] == "https://cdn.example.com/v/media.mp4"
+    assert task.extra["init_range"] == [0, 719]
+
+
 def test_enrich_failure_keeps_task_for_retry(store, settings) -> None:
     detector = MediaDetector(store, settings, fetcher=FakeFetcher())
     task = detector.handle(observation("https://cdn.example.com/v/master.m3u8", MediaKind.HLS))

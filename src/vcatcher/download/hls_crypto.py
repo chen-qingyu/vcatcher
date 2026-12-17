@@ -75,8 +75,9 @@ def _decrypt_bytes(payload: bytes, key: bytes, iv: bytes) -> bytes:
     pad = plain[-1]
     if 1 <= pad <= _AES_BLOCK_SIZE and plain[-pad:] == bytes([pad]) * pad:
         plain = plain[:-pad]
-    elif not _looks_plaintext(plain):
-        # No valid padding and no recognisable container: the key is probably wrong.
+    # Valid padding alone is not integrity: a wrong IV leaves the final block
+    # untouched while corrupting the first block. Always check the container.
+    if not _looks_plaintext(plain):
         raise DecryptError("解密后数据无效（密钥或 IV 可能已过期）")
     return plain
 

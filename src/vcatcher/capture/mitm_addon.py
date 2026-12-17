@@ -55,6 +55,9 @@ def _looks_interesting(flow: Any) -> bool:
     if content_type.startswith(_MEDIA_TYPES):
         return True
     path = flow.request.path.split("?", 1)[0].lower()
+    # Some HLS providers wrap extension-less manifests in an image/png body.
+    if path.startswith("/api/hls/") and not path.endswith(".png"):
+        return True
     return path.endswith(_MEDIA_SUFFIXES)
 
 

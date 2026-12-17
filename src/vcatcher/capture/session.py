@@ -160,7 +160,7 @@ class CaptureSession:
 
     def begin_capture(self) -> bool:
         """Start listening on an already-open browser; False if it cannot."""
-        if not self.running:
+        if not self.running or self._stop.is_set() or self._draining:
             return False
         # Visible in the next snapshot immediately; the loop attaches the
         # sniffers on its next tick (Playwright is single-threaded).
@@ -182,8 +182,10 @@ class CaptureSession:
 
     @property
     def running(self) -> bool:
-        """Return whether the capture thread is still alive."""
-        return self._thread is not None and self._thread.is_alive()
+        """Return whether the session is still in its running state."""
+        # The state flips only after the terminal "done" event is recorded, so
+        # snapshot/health callers never see a finished session without it.
+        return self.state == "running"
 
     @property
     def draining(self) -> bool:
@@ -243,9 +245,9 @@ class CaptureSession:
             self._emit("error", f"捕获失败：{self.error}")
         finally:
             self.finished_at = time.time()
+            self._emit("done", f"会话结束，共识别 {len(self.task_ids)} 个任务")
             if self.state == "running":  # _loop already marks hard failures
                 self.state = "finished"
-            self._emit("done", f"会话结束，共识别 {len(self.task_ids)} 个任务")
 
     def _loop(self) -> None:
         """Open the browser and pump the capture loop until it stops."""

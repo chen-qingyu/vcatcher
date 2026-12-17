@@ -17,6 +17,7 @@ import httpx
 
 from ..config import CHUNK_SIZE, DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT, RETRY_BACKOFF, DownloadSettings
 from ..media.classify import url_path_extension
+from ..media.wrapped import unwrap_png
 from .fsutil import replace_with_retry, unlink_with_retry
 from .hls_crypto import DecryptError, KeyRing, decrypt_file, parse_iv
 from .limiter import RateLimiter
@@ -304,6 +305,11 @@ class Downloader:
         attempts = 0
         recovered = False
         forbidden_retried = False
+        # Failures after adding bytes are progress, not a reason to give up.
+        # Only consecutive requests that leave the part file unchanged use up
+        # the configured retry budget. This matters for CDNs that cut every
+        # response early: each Range request still advances the file.
+        stalled_attempts = 0
         while True:
             if self._cancel.is_set():
                 raise _CancelledError("已中断")
@@ -325,13 +331,7 @@ class Downloader:
                 continue
             except _RetryableError as exc:
                 recovered = True
-                if attempts > self.settings.retries:
-                    raise DownloadError(
-                        f"下载失败（已重试 {self.settings.retries} 次）：{exc}",
-                        url=url,
-                        attempts=attempts,
-                    ) from exc
-                delay = RETRY_BACKOFF * (2 ** (attempts - 1))
+                stalled_attempts, delay = self._retry_delay(url, part, have, stalled_attempts, exc, attempts)
                 logger.debug("retry %s in %.1fs: %s", url, delay, exc)
                 time.sleep(delay)
                 continue
@@ -342,6 +342,32 @@ class Downloader:
                 raise
             self._note_success()
             return attempts, resumed_bytes, recovered
+
+    def _retry_delay(  # noqa: PLR0913, PLR0917 - each value is a distinct piece of transfer state
+        self,
+        url: str,
+        part: Path,
+        have: int,
+        stalled_attempts: int,
+        exc: _RetryableError,
+        attempts: int,
+    ) -> tuple[int, float]:
+        """Update the stalled-retry streak and return its backoff delay."""
+        after = part.stat().st_size if part.exists() else 0
+        if after > have:
+            stalled_attempts = 0
+        else:
+            stalled_attempts += 1
+        if stalled_attempts > self.settings.retries:
+            raise DownloadError(
+                f"下载失败（已重试 {self.settings.retries} 次）：{exc}",
+                url=url,
+                attempts=attempts,
+            ) from exc
+        # Back off from the start again after making progress; retry the same
+        # delay when a stalled attempt repeats.
+        delay = RETRY_BACKOFF * (2 ** max(0, stalled_attempts - 1))
+        return stalled_attempts, delay
 
     def _retry_forbidden(self, exc: DownloadError, *, already_retried: bool) -> bool:
         """Count a 403 and decide whether the caller should retry it once."""
@@ -378,6 +404,8 @@ class Downloader:
                 if _satisfied_part(response, have):
                     return have
                 raise _RestartError(f"HTTP 416：已有 {have} 字节，服务器不接受该起点")
+            if status == _HTTP_PARTIAL_CONTENT:
+                _check_partial_response(response, request_start, request_end, expected_total, byte_range)
             plan = _plan_transfer(status, have, byte_range, url)
             progress_total = _progress_total(expected_total, status, byte_range, response)
             return self._write_body(response, part, plan, progress_total)
@@ -402,6 +430,9 @@ class Downloader:
         """Write the response body into ``part`` as ``plan`` describes."""
         if self._cancel.is_set():
             raise _CancelledError("已中断")
+        content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type == "image/png":
+            return self._write_wrapped_png(response, part, plan, progress_total)
         written = 0
         try:
             with part.open(plan.mode) as fh:
@@ -415,9 +446,40 @@ class Downloader:
         except httpx.HTTPError as exc:
             raise _RetryableError(f"传输中断：{exc}") from exc
 
-        if written == 0 and plan.mode == "wb":
+        if written == 0:
+            # A zero-byte 206 must not make an already partial file look whole.
             raise _RetryableError("响应体为空")
         return plan.resumed
+
+    def _write_wrapped_png(
+        self,
+        response: httpx.Response,
+        part: Path,
+        plan: _Transfer,
+        progress_total: int | None,
+    ) -> int:
+        """Read a PNG-wrapped media response and write its real payload."""
+        if plan.mode == "ab" or plan.resumed:
+            # A resume offset refers to decoded TS bytes, while Range would
+            # address encoded PNG bytes. Restart the wrapped body from zero.
+            raise _RestartError("PNG 包装的媒体不能按解码后的偏移续传")
+        try:
+            encoded = response.read()
+        except httpx.HTTPError as exc:
+            raise _RetryableError(f"传输中断：{exc}") from exc
+        decoded = unwrap_png(encoded)
+        if decoded is None:
+            raise DownloadError("PNG 响应没有 roUd 媒体负载", url=str(response.request.url))
+        if plan.skip or plan.take is not None:
+            end = None if plan.take is None else plan.skip + plan.take
+            decoded = decoded[plan.skip : end]
+        if not decoded:
+            raise _RetryableError("解码后的响应体为空")
+        self.limiter.acquire(len(decoded))
+        with part.open("wb") as fh:
+            fh.write(decoded)
+        self._notify(len(decoded), progress_total)
+        return 0
 
     def download_segments(  # noqa: PLR0913 - one keyword per segment option; call sites stay explicit
         self,
@@ -510,8 +572,14 @@ class Downloader:
                 self._fetch_segment(segment, target, job)
             except _CancelledError:
                 return
-            except Exception:
+            except Exception as exc:
+                # An unexpected bug must fail the batch, not silently remove
+                # this segment from the merge and still report success.
                 logger.exception("segment worker crashed")
+                with job.lock:
+                    job.result.failed += 1
+                    job.result.errors.append(f"#{segment.idx}: 内部错误（{type(exc).__name__}）：{exc}")
+                job.tracker.add_segment()
             finally:
                 pending.task_done()
 
@@ -622,10 +690,18 @@ class Downloader:
 
 
 def _iter_payload(response: httpx.Response, skip: int, take: int | None, chunk_size: int) -> Iterator[bytes]:
-    """Yield body bytes, dropping the first ``skip`` and stopping after ``take``."""
+    """Yield body bytes as they arrive, dropping the first ``skip``.
+
+    ``take`` caps how many bytes are wanted. ``chunk_size`` is retained for
+    callers (and tests), but the response is deliberately not regrouped into
+    fixed-size chunks: httpx buffers an incomplete group and drops it when a
+    server cuts the connection mid-body. Writing every network chunk means the
+    next Range request can resume from the bytes that actually reached disk.
+    """
+    del chunk_size
     position = 0
     remaining = take
-    for chunk in response.iter_bytes(int(chunk_size) or 65536):
+    for chunk in response.iter_bytes():
         if not chunk:
             continue
         start = position
@@ -649,6 +725,56 @@ def _content_range_total(value: str | None) -> int | None:
         return None
     spec = value.split("*/", 1)[1].strip()
     return int(spec) if spec.isdigit() else None
+
+
+def _parse_content_range(value: str) -> tuple[int, int, int | None] | None:
+    """Parse ``bytes start-end/total``; ``None`` for malformed/unsatisfied ranges."""
+    unit, separator, span = value.strip().partition(" ")
+    if not separator or unit.lower() != "bytes" or "/" not in span or "-" not in span:
+        return None
+    bounds, _, total_raw = span.partition("/")
+    start_raw, _, end_raw = bounds.partition("-")
+    if not (start_raw.isdigit() and end_raw.isdigit()):
+        return None
+    start, end = int(start_raw), int(end_raw)
+    if start > end:
+        return None
+    total: int | None = None
+    if total_raw != "*":
+        if not total_raw.isdigit():
+            return None
+        total = int(total_raw)
+        if end >= total:
+            return None
+    return start, end, total
+
+
+def _check_partial_response(
+    response: httpx.Response,
+    request_start: int,
+    request_end: int | None,
+    expected_total: int | None,
+    byte_range: tuple[int, int] | None,
+) -> None:
+    """Reject a 206 whose declared byte range is not the requested slice."""
+    raw = response.headers.get("content-range")
+    if raw is None:
+        return  # some non-compliant CDNs omit it; retain the old lenient path
+    parsed = _parse_content_range(raw)
+    if parsed is None:
+        raise _RetryableError(f"服务器返回了无效的 Content-Range：{raw!r}")
+    start, end, total = parsed
+    if start != request_start:
+        # Appending a response that starts elsewhere duplicates or corrupts
+        # bytes. Drop the partial file and ask for the object from scratch.
+        raise _RestartError(f"服务器的续传起点不一致：请求 {request_start}，返回 {start}（{raw}）")
+    if request_end is not None and end > request_end:
+        raise _RestartError(f"服务器返回的范围超出请求：{raw}")
+    if byte_range is None and expected_total is not None and total is not None and total != expected_total:
+        raise _RestartError(f"服务器返回的总长度 {total} 与预期的 {expected_total} 不一致")
+    declared = response.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) != end - start + 1:
+        raise _RetryableError(f"206 响应的 Content-Length 与 Content-Range 不一致：{raw}")
 
 
 def _range_length(byte_range: tuple[int, int]) -> int:
@@ -725,10 +851,14 @@ def _check_destination(
     """Return the finished result when ``dest`` is whole, else clear stale output."""
     if dest.exists():
         size = dest.stat().st_size
-        if expected_total is None or size == expected_total:
+        if size > 0 and (expected_total is None or size == expected_total):
             return DownloadResult(dest, size, already_complete=True)
-        # A finished file with the wrong size is stale: start over.
+        # Empty or wrong-sized destination is stale: start over.
         unlink_with_retry(dest)
+    if expected_total is not None and part.exists() and part.stat().st_size > expected_total:
+        # A leftover longer than the target can never be resumed to the exact
+        # expected size; keeping it would make every retry fail verification.
+        unlink_with_retry(part)
     if not use_resume and part.exists():
         unlink_with_retry(part)
     return None

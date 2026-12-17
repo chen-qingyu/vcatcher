@@ -33,6 +33,8 @@ class ServerState:
     truncations: dict[str, list[int]] = field(default_factory=dict)
     # path -> status code returned instead of the body (401/403 hotlink blocks)
     status_overrides: dict[str, int] = field(default_factory=dict)
+    # path -> Content-Type override (defaults to application/octet-stream)
+    content_types: dict[str, str] = field(default_factory=dict)
     ignore_range: bool = False
     requests: list[tuple[str, dict[str, str]]] = field(default_factory=list)
 
@@ -100,7 +102,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
         body = data[start : end + 1]
         self.send_response(status)
-        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Type", state.content_types.get(path, "application/octet-stream"))
         self.send_header("Accept-Ranges", "none" if state.ignore_range else "bytes")
         self.send_header("Content-Length", str(len(body)))
         if status == 206:

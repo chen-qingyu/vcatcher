@@ -63,6 +63,53 @@ def test_set_value_rejects_bad_input(settings: Settings, key: str, value: str) -
         set_value(settings, key, value)
 
 
+def test_set_value_rejects_group_path_without_corrupting_settings(settings: Settings) -> None:
+    proxy = settings.capture.proxy
+    with pytest.raises(ValueError, match="分组"):
+        set_value(settings, "capture.proxy", "nope")
+    assert settings.capture.proxy is proxy
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("panel.port", "70000"),
+        ("panel.port", "0"),
+        ("download.concurrency", "0"),
+        ("download.segment_workers", "0"),
+        ("download.retries", "-1"),
+        ("capture.listen_seconds", "0"),
+        ("capture.channel", "evil-browser"),
+        ("capture.proxy.upstream", "http://127.0.0.1:notaport"),
+    ],
+)
+def test_set_value_rejects_out_of_range_values(settings: Settings, key: str, value: str) -> None:
+    before = repr(settings)
+    with pytest.raises(ValueError, match="配置项 "):
+        set_value(settings, key, value)
+    assert repr(settings) == before
+
+
+def test_failed_save_preserves_the_previous_config_file(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = load_settings()
+    settings.download.concurrency = 7
+    save_settings(settings)
+    before = (home / "config.toml").read_bytes()
+    settings.download.concurrency = 8
+
+    def broken_dump(_data: object, handle: object) -> None:
+        handle.write(b"[download]\nconcurrency = ")  # type: ignore[attr-defined]
+        raise OSError("disk full")
+
+    monkeypatch.setattr("vcatcher.config.tomli_w.dump", broken_dump)
+    with pytest.raises(OSError, match="disk full"):
+        save_settings(settings)
+
+    assert (home / "config.toml").read_bytes() == before
+    assert load_settings().download.concurrency == 7
+    assert not list(home.glob(".config.toml.*.tmp"))
+
+
 def test_every_setting_has_help_text(settings: Settings) -> None:
     from vcatcher.config import CONFIG_SECTIONS, SETTING_HELP, setting_leaves
 

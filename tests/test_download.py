@@ -1,7 +1,10 @@
+import struct
 import time
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 from support import MediaServer
 
@@ -21,6 +24,14 @@ if TYPE_CHECKING:
     from vcatcher.download.progress import ProgressEvent
 
 PAYLOAD = bytes(range(256)) * 16  # 4 KiB, deterministic
+
+
+def png_wrapped(payload: bytes, *, compressed: bool = False) -> bytes:
+    """Wrap bytes the way rou.video's /api/hls and .png segment endpoints do."""
+    flags = 1 if compressed else 0
+    body = zlib.compress(payload) if compressed else payload
+    chunk = b"roUd" + bytes([flags]) + body
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(body) + 1) + chunk + b"\x00\x00\x00\x00"
 
 
 @pytest.fixture
@@ -99,6 +110,65 @@ def test_resume_from_part_file(server, settings, tmp_path: Path) -> None:
     assert server.state.requests_for("/v/big.mp4")[0]["range"] == "bytes=1000-"
 
 
+def test_206_with_wrong_start_restarts_instead_of_duplicating_bytes(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = bytes(range(200))
+    url = "https://cdn.example/v/wrong-start.bin"
+    dest = tmp_path / "wrong-start.bin"
+    dest.with_name(dest.name + ".part").write_bytes(payload[:100])
+    seen_ranges: list[str | None] = []
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, headers: dict[str, str]) -> httpx.Response:
+            seen_ranges.append(headers.get("Range"))
+            request = httpx.Request("GET", url)
+            if headers.get("Range") == "bytes=100-":
+                return httpx.Response(
+                    206,
+                    headers={"content-range": "bytes 0-99/200", "content-length": "100"},
+                    content=payload[:100],
+                    request=request,
+                )
+            return httpx.Response(200, headers={"content-length": "200"}, content=payload, request=request)
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        result = dl.download_file(url, dest, expected_size=len(payload))
+
+    assert dest.read_bytes() == payload
+    assert result.bytes_written == len(payload)
+    # The bad partial response was discarded and the object re-fetched whole.
+    assert seen_ranges == ["bytes=100-", None]
+
+
+def test_empty_206_does_not_report_partial_as_complete(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = bytes(range(200))
+    url = "https://cdn.example/v/empty-206.bin"
+    dest = tmp_path / "empty-206.bin"
+    part = dest.with_name(dest.name + ".part")
+    part.write_bytes(payload[:100])
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, _headers: dict[str, str]) -> httpx.Response:
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 100-199/200", "content-length": "0"},
+                content=b"",
+                request=httpx.Request("GET", url),
+            )
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        with pytest.raises(DownloadError):
+            dl.download_file(url, dest)
+
+    assert not dest.exists()
+    assert part.read_bytes() == payload[:100]
+
+
 def test_server_ignoring_range_restarts_cleanly(server, settings, tmp_path: Path) -> None:
     server.state.add("/v/c.mp4", PAYLOAD)
     server.state.ignore_range = True
@@ -129,6 +199,33 @@ def test_existing_file_handling(
     assert result.already_complete is (expected_requests == 0)
     assert server.state.count("/v/existing.mp4") == expected_requests
     assert dest.read_bytes() == PAYLOAD
+
+
+def test_empty_destination_is_not_treated_as_complete(server, settings, tmp_path: Path) -> None:
+    server.state.add("/v/empty-dest.mp4", PAYLOAD)
+    dest = tmp_path / "empty-dest.mp4"
+    dest.write_bytes(b"")
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url("/v/empty-dest.mp4"), dest)
+
+    assert result.already_complete is False
+    assert dest.read_bytes() == PAYLOAD
+    assert server.state.count("/v/empty-dest.mp4") == 1
+
+
+def test_oversized_part_file_is_discarded_before_resuming(server, settings, tmp_path: Path) -> None:
+    server.state.add("/v/oversized-part.mp4", PAYLOAD)
+    dest = tmp_path / "oversized-part.mp4"
+    part = dest.with_name(dest.name + ".part")
+    part.write_bytes(PAYLOAD + b"stale trailing bytes")
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url("/v/oversized-part.mp4"), dest, expected_size=len(PAYLOAD))
+
+    assert result.already_complete is False
+    assert dest.read_bytes() == PAYLOAD
+    assert "range" not in server.state.requests_for("/v/oversized-part.mp4")[0]
 
 
 def test_retry_on_server_errors_then_succeed(server, settings, tmp_path: Path) -> None:
@@ -227,10 +324,87 @@ def test_truncated_body_resumes_on_retry(server, settings, tmp_path: Path) -> No
     requests = server.state.requests_for("/v/g.mp4")
     assert "range" not in requests[0]
     assert requests[-1]["range"].startswith("bytes=")
-    # Resume from what actually reached disk (a partial chunk is discarded).
+    # Resume from what actually reached disk.
     offset = int(requests[-1]["range"][len("bytes=") : -1])
     assert 0 < offset <= 1500
     assert result.resumed_bytes == offset
+
+
+def test_truncated_body_smaller_than_chunk_keeps_partial_bytes(server, settings, tmp_path: Path) -> None:
+    """A drop before the stream read size must not discard already-sent bytes."""
+    server.state.add("/v/g-small.mp4", PAYLOAD)
+    server.state.truncate_next("/v/g-small.mp4", 300)
+    dest = tmp_path / "g-small.mp4"
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url("/v/g-small.mp4"), dest)
+
+    assert dest.read_bytes() == PAYLOAD
+    assert result.resumed_bytes == 300
+    requests = server.state.requests_for("/v/g-small.mp4")
+    assert "range" not in requests[0]
+    assert requests[1]["range"] == "bytes=300-"
+
+
+def test_progress_on_each_retry_does_not_exhaust_retry_budget(server, settings, tmp_path: Path) -> None:
+    """Repeated truncation may need more requests than ``retries`` when each advances."""
+    server.state.add("/v/g-progress.mp4", PAYLOAD)
+    for _ in range(3):
+        server.state.truncate_next("/v/g-progress.mp4", 300)
+    settings.download.retries = 1
+    dest = tmp_path / "g-progress.mp4"
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url("/v/g-progress.mp4"), dest)
+
+    assert dest.read_bytes() == PAYLOAD
+    assert result.attempts >= 4
+    ranges = [item.get("range") for item in server.state.requests_for("/v/g-progress.mp4")]
+    assert ranges == [None, "bytes=300-", "bytes=600-", "bytes=900-"]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_png_wrapped_response_is_unwrapped(server, settings, tmp_path: Path, *, compressed: bool) -> None:
+    path = "/v/wrapped.png"
+    payload = b"\x47" + PAYLOAD[1:]
+    server.state.add(path, png_wrapped(payload, compressed=compressed))
+    server.state.content_types[path] = "image/png"
+    dest = tmp_path / "wrapped.ts"
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url(path), dest)
+
+    assert dest.read_bytes() == payload
+    assert result.bytes_written == len(payload)
+
+
+def test_manifest_fetcher_decodes_png_wrapped_playlist(server) -> None:
+    from vcatcher.capture.detector import ManifestFetcher
+
+    path = "/api/hls/video-id"
+    playlist = "#EXTM3U\n#EXT-X-ENDLIST\n"
+    server.state.add(path, png_wrapped(playlist.encode(), compressed=True))
+    server.state.content_types[path] = "image/png"
+
+    assert ManifestFetcher(timeout=5.0).fetch(server.url(path), {}) == playlist
+
+
+def test_unexpected_worker_error_fails_segment_batch(
+    server, settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    segment = Segment(idx=0, url=server.url("/v/worker-crash.ts"))
+
+    def crash(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("unexpected boom")
+
+    monkeypatch.setattr(Downloader, "_fetch_segment", crash)
+    with downloader(settings) as dl:
+        result = dl.download_segments([segment], tmp_path / "segments")
+
+    assert result.ok is False
+    assert result.failed == 1
+    assert result.completed == 0
+    assert "RuntimeError" in result.errors[0] and "unexpected boom" in result.errors[0]
 
 
 def test_byte_range_segment_download(server, settings, tmp_path: Path) -> None:
@@ -523,6 +697,11 @@ def test_aes128_roundtrip_and_iv_handling() -> None:
     # A wrong key cannot be silently accepted: padding and header both fail.
     with pytest.raises(DecryptError):
         _decrypt_bytes(ciphertext, bytes(16), iv)
+    # A wrong IV keeps the padding intact but corrupts the first block; the
+    # container check must still reject it instead of returning garbage.
+    wrong_iv = bytes([iv[0] ^ 1]) + iv[1:]
+    with pytest.raises(DecryptError):
+        _decrypt_bytes(ciphertext, key, wrong_iv)
 
 
 def test_aes128_segment_download_decrypts_in_place(server, settings, tmp_path: Path) -> None:

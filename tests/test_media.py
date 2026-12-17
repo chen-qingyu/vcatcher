@@ -19,6 +19,7 @@ from vcatcher.media.hls import (
     select_audio_rendition,
     select_variant,
 )
+from vcatcher.media.wrapped import unwrap_png
 from vcatcher.models import MediaKind
 
 # --------------------------------------------------------------------------
@@ -41,6 +42,8 @@ from vcatcher.models import MediaKind
         ("https://cdn.example.com/stream", "application/x-mpegURL; charset=utf-8", MediaKind.HLS),
         ("https://cdn.example.com/stream", "application/octet-stream", None),
         ("https://cdn.example.com/v/index.m3u8", "application/octet-stream", MediaKind.HLS),
+        ("https://rou.video/api/hls/abc123", "image/png", MediaKind.HLS),
+        ("https://rou.video/api/hls/abc123?kind=thumbs", "text/plain", None),
         ("blob:https://example.com/6f0d2b1a", None, MediaKind.BLOB),
         ("https://example.com/watch?v=1&file=clip.m3u8", None, None),
         ("https://cdn.example.com/stream", "video/x-unknown-format", MediaKind.OTHER),
@@ -64,6 +67,24 @@ def test_hls_fmp4_chunks_served_as_mp4_are_segments() -> None:
     # A whole video and an ad creative must keep becoming tasks.
     assert not looks_like_segment("https://cdn/a/movie.mp4")
     assert not looks_like_segment("https://cdn/a/9971-0-300x250.medium.mp4")
+
+
+def test_png_rodu_chunk_carries_plain_and_compressed_payloads() -> None:
+    import struct
+    import zlib
+
+    payload = b"\x47" + bytes(range(187)) * 3
+
+    def wrapped(data: bytes, *, compressed: bool) -> bytes:
+        flags = 1 if compressed else 0
+        body = zlib.compress(data) if compressed else data
+        chunk = b"roUd" + bytes([flags]) + body
+        return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(body) + 1) + chunk + b"\x00\x00\x00\x00"
+
+    assert unwrap_png(wrapped(payload, compressed=False)) == payload
+    assert unwrap_png(wrapped(payload, compressed=True)) == payload
+    assert unwrap_png(b"\x89PNG\r\n\x1a\nnot really a png") is None
+    assert unwrap_png(b"not a png") is None
 
 
 # --------------------------------------------------------------------------
@@ -317,6 +338,20 @@ def test_segment_timeline_with_time_template() -> None:
     ]
     assert [s.duration for s in rep.segments] == [2.0, 2.0, 2.0, 1.0]
     assert rep.init_url == "https://cdn.example.com/v/v1-init.mp4"
+
+
+def test_segment_timeline_negative_repeat_covers_period_end() -> None:
+    manifest = parse_manifest(
+        """<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT10S">
+        <Period><AdaptationSet contentType="video"><Representation id="v" bandwidth="1">
+        <SegmentTemplate timescale="1" media="s-$Time$.m4s">
+        <SegmentTimeline><S t="0" d="3" r="-1"/></SegmentTimeline>
+        </SegmentTemplate></Representation></AdaptationSet></Period></MPD>""",
+        "https://cdn.example.com/v/stream.mpd",
+    )
+
+    starts = [segment.url.rsplit("-", 1)[-1] for segment in manifest.representations[0].segments]
+    assert starts == ["0.m4s", "3.m4s", "6.m4s", "9.m4s"]
 
 
 def test_segment_list() -> None:
