@@ -140,6 +140,15 @@ _EVENT_ICON = {
 }
 
 
+def _recover_interrupted(store: Store, settings: Settings, note: str) -> None:
+    """Recover tasks left active by a dead process before consuming queues."""
+    from .download.pipeline import recover_interrupted_tasks
+
+    recovered = recover_interrupted_tasks(store, settings)
+    if recovered:
+        console.print(f"[yellow]已恢复 {len(recovered)} 个上次中断的下载任务{note}[/yellow]")
+
+
 def _render_capture_event(event: Any) -> None:
     """Print one capture session event (also used by `capture --json` consumers)."""
     style = _EVENT_STYLE.get(event.kind, "white")
@@ -192,6 +201,7 @@ def capture(  # noqa: PLR0913 - Typer 参数即 CLI 选项，不能合并为参�
     app_ctx.bootstrap()
     settings = app_ctx.settings
     store = app_ctx.store
+    _recover_interrupted(store, settings, "，可继续自动下载。")
 
     session = CaptureSession(
         settings,
@@ -357,6 +367,8 @@ def _download_pending(store: Store, settings: Settings, options: _DownloadOption
     """Download every waiting or failed task in turn, then report any failures."""
     from .download.pipeline import PipelineError
 
+    _recover_interrupted(store, settings, "，可继续重试。")
+
     waitlist = [
         item
         for item in store.list_tasks(limit=500)
@@ -479,6 +491,10 @@ def _run_panel(ctx: typer.Context) -> None:
         raise _fail(
             f"端口 {listen_port} 无法监听：{exc}（用 `vcatcher config set panel.port` 换一个端口）"
         ) from None
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        if code:
+            raise _fail(f"面板启动失败（退出码 {code}），请查看上方错误或运行 `vcatcher doctor`") from None
     except KeyboardInterrupt:
         console.print("\n[yellow]面板已停止[/yellow]")
 

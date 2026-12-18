@@ -811,7 +811,9 @@ function jobCell(task) {
   const job = task.job;
   if (!job) return null;
   const wrap = el("div");
-  if (job.status === "running") {
+  if (job.status === "queued") {
+    wrap.append(el("span", { className: "job-text", textContent: job.message || "排队中" }));
+  } else if (job.status === "running") {
     const segTotal = job.total || 0;
     const done = job.completed || 0;
     // Direct downloads may only report bytes; the task knows the full size.
@@ -869,10 +871,10 @@ function taskRow(task) {
   const job = jobCell(task);
   if (job) statusCell.append(job);
 
-  const running = Boolean(task.job && task.job.status === "running");
+  const jobActive = Boolean(task.job && (task.job.status === "running" || task.job.status === "queued"));
   // A capture session can download in the background without a panel job, so
   // the task status is the only signal that the files are already in use.
-  const busy = running || task.status === "downloading" || task.status === "merging";
+  const busy = jobActive || task.status === "downloading" || task.status === "merging";
   const actions = el("div", { className: "row-actions" });
 
   const downloadBtn = el("button", { className: "btn-dl", title: "选择输出目录 / 是否重新下载，然后开始下载并合并" });
@@ -1042,8 +1044,14 @@ async function showDetail(taskId) {
     kvRow(dl, "时长", humanDuration(task.duration));
     kvRow(dl, "输出", task.output_path, "mono");
     if (task.error) kvRow(dl, "错误", task.error, "bad");
-    if (task.job && task.job.status === "running") {
-      kvRow(dl, "进度", task.job.message + " (" + humanSize(task.job.bytes_done) + ")");
+    if (task.job && (task.job.status === "running" || task.job.status === "queued")) {
+      kvRow(
+        dl,
+        "进度",
+        task.job.status === "queued"
+          ? (task.job.message || "排队中")
+          : task.job.message + " (" + humanSize(task.job.bytes_done) + ")",
+      );
     }
     $("#detailLogs").textContent = data.logs.map((entry) =>
       entry.ts.replace("T", " ").replace("+00:00", "") + "  " + entry.level.padEnd(7) + " " + entry.message
@@ -1490,7 +1498,11 @@ $("#clearIgnored").addEventListener("click", async (event) => {
 $("#downloadPending").addEventListener("click", async () => {
   try {
     const data = await api("/api/download/pending", { method: "POST" });
-    toast(data.started.length ? "已排队 " + data.started.length + " 个任务" : "没有待下载的任务");
+    const failedCount = (data.failed || []).length;
+    let message = data.started.length ? "已接受 " + data.started.length + " 个任务" : "没有待下载的任务";
+    if (data.queued && data.queued.length) message += "，其中 " + data.queued.length + " 个排队中";
+    if (failedCount) message += "，" + failedCount + " 个无法启动";
+    toast(message);
     refreshTasks();
   } catch (err) { toast(err.message); }
 });

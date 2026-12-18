@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from ..models import MediaKind, MediaTask, TaskStatus, human_size
 from .pipeline import PipelineError, TaskPipeline
+from .scheduler import get_scheduler
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -89,13 +90,16 @@ class AutoDownloader:
         self._started: set[str] = set()
         self._announced: set[str] = set()
         self._announced_order: deque[str] = deque()
-        self._threads: list[threading.Thread] = []
+        self._scheduler = get_scheduler(settings)
+        self._done_events: list[threading.Event] = []
+        self._cancelled = threading.Event()
         self._pipelines: list[TaskPipeline] = []
 
     def cancel(self) -> None:
         """Ask every in-flight auto download to stop at the next chunk boundary."""
         with self._lock:
             pipelines = list(self._pipelines)
+        self._cancelled.set()
         for pipeline in pipelines:
             pipeline.cancel()
 
@@ -138,33 +142,33 @@ class AutoDownloader:
         for key in pending:
             self._start(key)
 
-        threads = list(self._threads)
+        with self._lock:
+            events = list(self._done_events)
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
-            for thread in threads:
-                while thread.is_alive():
-                    if deadline is not None and time.monotonic() >= deadline:
-                        return sum(1 for item in threads if item.is_alive())
-                    thread.join(0.2)
+            for event in events:
+                while not event.is_set():
+                    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                    if remaining is not None and remaining <= 0:
+                        return sum(1 for item in events if not item.is_set())
+                    event.wait(0.2 if remaining is None else min(0.2, remaining))
         except KeyboardInterrupt:
             logger.info("auto download wait interrupted; partial segments stay resumable")
         finally:
             with self._lock:
                 self._prune_finished_locked()
-        return sum(1 for thread in threads if thread.is_alive())
+        return sum(1 for event in events if not event.is_set())
 
     @property
     def active(self) -> bool:
         """Return whether any auto download thread is still running."""
         with self._lock:
             self._prune_finished_locked()
-            return bool(self._threads)
+            return bool(self._done_events)
 
     def _prune_finished_locked(self) -> None:
-        """Drop references to threads that already exited (caller holds the lock)."""
-        # ``ident is None`` means start() has not run yet; _start holds the lock
-        # only while appending, so that state must be kept as pending work.
-        self._threads = [thread for thread in self._threads if thread.ident is None or thread.is_alive()]
+        """Drop completion holders that finished (caller holds the lock)."""
+        self._done_events = [event for event in self._done_events if not event.is_set()]
 
     def _start(self, key: str) -> None:
         with self._lock:
@@ -177,22 +181,32 @@ class AutoDownloader:
                 return
             best = max(candidates, key=_score)
             self._started.add(key)
-            thread = threading.Thread(
-                target=self._run, args=(best,), name=f"vcatcher-auto-{best.id}", daemon=True
-            )
-            self._threads.append(thread)
-        self._emit(AutoEvent("started", best))
-        try:
-            thread.start()
-        except Exception as exc:  # noqa: BLE001 - thread exhaustion must not kill capture
+            done = threading.Event()
+            self._done_events.append(done)
+
+        def run_entry() -> None:
+            try:
+                if not self._cancelled.is_set():
+                    self._run(best)
+            finally:
+                done.set()
+
+        def on_error(exc: Exception) -> None:
             with self._lock:
                 self._started.discard(key)
-                if thread in self._threads:
-                    self._threads.remove(thread)
+                if done in self._done_events:
+                    self._done_events.remove(done)
                 self._candidates.setdefault(key, {})[best.id] = best
                 self._deadlines[key] = time.monotonic() + self.settle
             logger.warning("cannot start auto download for %s: %s", best.id, exc)
             self._emit(AutoEvent("failed", best, f"无法启动自动下载线程：{exc}"))
+
+        self._scheduler.submit(
+            run_entry,
+            name=f"auto-{best.id}",
+            on_start=lambda: self._emit(AutoEvent("started", best)),
+            on_error=on_error,
+        )
 
     def _run(self, task: MediaTask) -> None:
         last_progress = 0.0

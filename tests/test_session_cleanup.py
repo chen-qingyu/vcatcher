@@ -1,5 +1,6 @@
 """Capture startup unwinds proxy resources and keeps configured secrets."""
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -92,3 +93,43 @@ def test_backend_event_redacts_upstream_credentials(settings, store) -> None:
     assert any("代理链已启用" in message for message in messages)
     assert "s3cret" not in " ".join(messages) and "alice:" not in " ".join(messages)
     assert any("***@" in message for message in messages)
+
+
+def test_begin_capture_is_refused_after_stop_or_while_draining(settings, store) -> None:
+    stopped = _session(settings, store)
+    stopped.state = "running"
+    assert stopped.begin_capture() is True
+    stopped.stop()
+    assert stopped.begin_capture() is False
+
+    draining = _session(settings, store)
+    draining.state = "running"
+    draining._draining = True
+    assert draining.begin_capture() is False
+
+
+def test_pump_marks_draining_before_leaving_browser_context(settings, store, monkeypatch) -> None:
+    session = CaptureSession(
+        settings,
+        store,
+        CaptureOptions(url="https://site.example/watch", auto_download=False, start_armed=False),
+    )
+    page = SimpleNamespace(goto=lambda *_a, **_k: None)
+    context = SimpleNamespace(add_init_script=lambda **_kw: None, on=lambda *_a: None)
+    ctx = SimpleNamespace(
+        browser=SimpleNamespace(channel="test", headless=True),
+        context=context,
+        page=page,
+        detector=None,
+        auto=None,
+        proxy_session=None,
+        proxy_tail=None,
+        watchers=[],
+        capturing=False,
+        deadline=None,
+        timed_out=True,
+    )
+    monkeypatch.setattr(session, "_tick", lambda _ctx: False)
+    session._pump(ctx)
+    assert session._draining is True
+    assert any("浏览器窗口已全部关闭" in event.message for event in session._events)

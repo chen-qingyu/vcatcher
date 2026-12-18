@@ -526,7 +526,7 @@ def test_auto_download_recovers_when_starting_thread_fails(store, settings, monk
     assert calls == 2
     assert runs == [task.id]
     assert [event.kind for event in events] == ["started", "failed", "started", "finished"]
-    assert not auto._threads  # the finished thread reference is pruned
+    assert not auto._done_events  # the finished completion holder is pruned
 
 
 def test_auto_download_announcements_are_bounded(store, settings, monkeypatch) -> None:

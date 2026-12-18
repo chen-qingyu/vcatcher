@@ -52,7 +52,7 @@ class JobState:
     """In-memory state of one running download."""
 
     task_id: str
-    status: str = "running"  # running | completed | failed
+    status: str = "running"  # queued | running | completed | failed
     message: str = ""
     bytes_done: int = 0
     bytes_total: int | None = None
@@ -88,7 +88,7 @@ class JobRegistry:
         """Claim the running slot for a task, or return None if it is taken."""
         with self._lock:
             current = self._jobs.get(task_id)
-            if current is not None and current.status == "running":
+            if current is not None and current.status in {"queued", "running"}:
                 return None
             job = JobState(task_id=task_id, started_at=time.time())
             self._jobs[task_id] = job
@@ -109,9 +109,9 @@ class JobRegistry:
                 job.finished_at = time.time()
 
     def running(self) -> dict[str, JobState]:
-        """Return a snapshot of the jobs that are still running."""
+        """Return a snapshot of jobs that are running or waiting for a slot."""
         with self._lock:
-            return {key: job for key, job in self._jobs.items() if job.status == "running"}
+            return {key: job for key, job in self._jobs.items() if job.status in {"queued", "running"}}
 
 
 class CaptureRequest(BaseModel):
@@ -230,6 +230,11 @@ def create_app(
     app.state.store = store
     app.state.token = token or secrets.token_urlsafe(24)
     app.state.jobs = jobs or JobRegistry()
+    from ..download.pipeline import recover_interrupted_tasks
+    from ..download.scheduler import get_scheduler
+
+    app.state.scheduler = get_scheduler(settings)
+    recover_interrupted_tasks(store, settings)
     app.state.capture = None
     app.state.capture_lock = threading.Lock()
 
@@ -295,7 +300,7 @@ def _register_task_routes(app: FastAPI, settings: Settings, store: Store) -> Non
         )
 
 
-def _register_download_routes(app: FastAPI, store: Store) -> None:
+def _register_download_routes(app: FastAPI, store: Store) -> None:  # noqa: C901 - two download routes
     @app.post("/api/tasks/{task_id}/download", dependencies=_TOKEN_DEPS)
     def start_download(
         task_id: str,
@@ -311,13 +316,15 @@ def _register_download_routes(app: FastAPI, store: Store) -> None:
         if job is None:
             raise HTTPException(status_code=409, detail="该任务正在下载中")
 
-        thread = threading.Thread(
-            target=_run_job,
-            args=(app, task.id, force, keep_segments, output_dir),
-            name=f"vcatcher-job-{task.id}",
-            daemon=True,
+        job.status = "queued"
+        job.message = "排队中"
+        entry = _submit_job(
+            app,
+            job,
+            lambda: _run_job(app, task.id, force, keep_segments, output_dir),
         )
-        thread.start()
+        if entry.error is not None:
+            raise HTTPException(status_code=500, detail=f"无法启动下载线程：{entry.error}")
         return JSONResponse({"job": job.to_dict()}, status_code=202)
 
     @app.post("/api/download/pending", dependencies=_TOKEN_DEPS)
@@ -325,21 +332,26 @@ def _register_download_routes(app: FastAPI, store: Store) -> None:
         """Queue every task that is waiting to be downloaded (or failed)."""
         ready = {TaskStatus.DISCOVERED, TaskStatus.READY, TaskStatus.FAILED}
         started: list[str] = []
+        queued: list[str] = []
+        failed: list[dict[str, str]] = []
         for task in store.list_tasks(limit=500):
             if task.status not in ready:
                 continue
             if task.extra.get("downloadable") is False or task.kind.value == "blob":
                 continue
-            if app.state.jobs.begin(task.id) is None:
+            job = app.state.jobs.begin(task.id)
+            if job is None:
                 continue
-            threading.Thread(
-                target=_run_job,
-                args=(app, task.id, force, None, None),
-                name=f"vcatcher-job-{task.id}",
-                daemon=True,
-            ).start()
+            job.status = "queued"
+            job.message = "排队中"
+            entry = _submit_job(app, job, lambda task_id=task.id: _run_job(app, task_id, force, None, None))
+            if entry.error is not None:
+                failed.append({"id": task.id, "error": f"无法启动下载线程：{entry.error}"})
+                continue
             started.append(task.id)
-        return JSONResponse({"started": started}, status_code=202)
+            if not entry.started:
+                queued.append(task.id)
+        return JSONResponse({"started": started, "queued": queued, "failed": failed}, status_code=202)
 
 
 def _register_delete_routes(app: FastAPI, store: Store) -> None:
@@ -348,7 +360,7 @@ def _register_delete_routes(app: FastAPI, store: Store) -> None:
         task = _resolve(store, task_id)
         job = app.state.jobs.get(task.id)
         busy = task.status in {TaskStatus.DOWNLOADING, TaskStatus.MERGING}
-        if busy or (job is not None and job.status == "running"):
+        if busy or (job is not None and job.status in {"queued", "running"}):
             raise HTTPException(status_code=409, detail="任务正在下载中，不能删除")
         return JSONResponse({"deleted": store.delete_task(task.id)})
 
@@ -598,6 +610,25 @@ def _load_task(store: Store, task_id: str) -> MediaTask:
     return task
 
 
+def _submit_job(app: FastAPI, job: JobState, fn: Any) -> Any:
+    """Submit a panel job to the shared bounded scheduler."""
+    jobs: JobRegistry = app.state.jobs
+
+    def on_start() -> None:
+        job.status = "running"
+        job.message = "下载中"
+
+    def on_error(exc: Exception) -> None:
+        jobs.finish(job.task_id, "failed", f"无法启动下载线程：{exc}")
+
+    return app.state.scheduler.submit(
+        fn,
+        name=f"job-{job.task_id}",
+        on_start=on_start,
+        on_error=on_error,
+    )
+
+
 def _run_job(
     app: FastAPI,
     task_id: str,
@@ -715,6 +746,8 @@ def serve(
     open_browser: bool | None = None,
 ) -> None:
     """Run the panel until interrupted."""
+    import socket
+
     import uvicorn
 
     host = PANEL_HOST
@@ -723,9 +756,28 @@ def serve(
     url = f"http://{host}:{listen_port}/"
 
     app = create_app(settings, store)
-    from ..download.pipeline import recover_interrupted_tasks
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, listen_port))
+        sock.set_inheritable(True)
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=listen_port, log_level="warning"))
+        if should_open:
+            threading.Thread(
+                target=_open_when_started,
+                args=(server, url),
+                name="vcatcher-panel-open",
+                daemon=True,
+            ).start()
+        server.run(sockets=[sock])
+    finally:
+        sock.close()
 
-    recover_interrupted_tasks(store, settings)
-    if should_open:
-        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    uvicorn.run(app, host=host, port=listen_port, log_level="warning")
+
+def _open_when_started(server: Any, url: str, timeout: float = 30.0) -> None:
+    """Open the panel only after uvicorn reports that it is actually serving."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not server.should_exit:
+        if server.started:
+            webbrowser.open(url)
+            return
+        time.sleep(0.05)

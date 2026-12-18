@@ -345,15 +345,20 @@ class CaptureSession:
 
         ctx.capturing = self._armed
         ctx.deadline = time.monotonic() + max(5.0, ctx.listen) if self._armed else None
-        while not self._stop.is_set():
-            self._arm_if_needed(ctx)
-            if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
-                break
-            if not self._tick(ctx):
-                self._emit("info", "浏览器窗口已全部关闭。")
-                ctx.timed_out = False
-                break
-            self._pause(ctx.page)
+        try:
+            while not self._stop.is_set():
+                self._arm_if_needed(ctx)
+                if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
+                    break
+                if not self._tick(ctx):
+                    self._emit("info", "浏览器窗口已全部关闭。")
+                    ctx.timed_out = False
+                    break
+                self._pause(ctx.page)
+        finally:
+            # Refuse a new arm as soon as the loop is ending, not only once
+            # _shutdown starts (closing the browser/context can take a while).
+            self._draining = True
         if ctx.timed_out:
             self._emit_stop_reason()
 
