@@ -32,6 +32,11 @@ _FMP4_HEADER_SIZE = 8
 class DecryptError(RuntimeError):
     """A segment could not be decrypted; the message is user-facing."""
 
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        """Initialize the error, optionally keeping an HTTP status from a key request."""
+        super().__init__(message)
+        self.status = status
+
 
 def parse_iv(raw: str | None, sequence: int | None) -> bytes | None:
     """Return the 16-byte IV for a segment, or None when we cannot know it."""
@@ -58,6 +63,11 @@ def _looks_plaintext(data: bytes) -> bool:
     if data[0] == _TS_SYNC_BYTE:  # TS sync byte
         return True
     return len(data) >= _FMP4_HEADER_SIZE and data[4:8] in _FMP4_BOXES
+
+
+def looks_like_plaintext(data: bytes) -> bool:
+    """Return whether ``data`` starts like a decrypted TS or fMP4 segment."""
+    return _looks_plaintext(data)
 
 
 def _decrypt_bytes(payload: bytes, key: bytes, iv: bytes) -> bytes:

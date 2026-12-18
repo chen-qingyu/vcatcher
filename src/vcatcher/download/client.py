@@ -17,9 +17,9 @@ import httpx
 
 from ..config import CHUNK_SIZE, DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT, RETRY_BACKOFF, DownloadSettings
 from ..media.classify import url_path_extension
-from ..media.wrapped import unwrap_png
+from ..media.wrapped import PNG_SIGNATURE, WrappedPngError, iter_unwrap_png
 from .fsutil import replace_with_retry, unlink_with_retry
-from .hls_crypto import DecryptError, KeyRing, decrypt_file, parse_iv
+from .hls_crypto import DecryptError, KeyRing, decrypt_file, looks_like_plaintext, parse_iv
 from .limiter import RateLimiter
 from .progress import ProgressCallback, ProgressEvent, ProgressTracker
 
@@ -31,7 +31,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("vcatcher.download")
 
-RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+RETRYABLE_STATUS = frozenset({408, 425, 429, *range(500, 600)})
+
+#: Hard ceiling on requests for one object, even while every request makes
+#: progress. The configured ``retries`` budget still applies to stalled rounds.
+_MAX_TRANSFER_ATTEMPTS = 200
+#: Hard wall-clock ceiling for one file transfer; long enough for large media
+#: on slow links, short enough to bound a server that trickles bytes forever.
+_MAX_TRANSFER_SECONDS = 6 * 60 * 60
+#: AES block size; decrypted plaintext is at most this many bytes shorter than
+#: the ciphertext it came from.
+_AES_BLOCK_SIZE = 16
 
 _HTTP_OK = 200
 _HTTP_PARTIAL_CONTENT = 206
@@ -90,6 +100,10 @@ class DownloadError(RuntimeError):
 
 class _RetryableError(Exception):
     """Internal marker: the same request may succeed if repeated."""
+
+
+class _WrappedFullBodyNeededError(Exception):
+    """The PNG body arrived from an encoded Range and must be fetched whole."""
 
 
 class _RestartError(Exception):
@@ -203,6 +217,8 @@ class Downloader:
         self._ok_streak = 0
         self._slow = False
         self._next_slot = 0.0
+        self._wrapped_lock = threading.Lock()
+        self._wrapped_urls: set[str] = set()
         self.bytes_done = 0
 
     def cancel(self) -> None:
@@ -216,6 +232,16 @@ class Downloader:
                 return False
             self._forbidden_retries += 1
             return True
+
+    def _is_known_wrapped(self, url: str) -> bool:
+        """Return whether an earlier response proved ``url`` is PNG-wrapped."""
+        with self._wrapped_lock:
+            return url in self._wrapped_urls
+
+    def _remember_wrapped(self, url: str) -> None:
+        """Remember a wrapped URL so later ranges fetch it without Range."""
+        with self._wrapped_lock:
+            self._wrapped_urls.add(url)
 
     def _note_forbidden(self) -> None:
         """Count a 403 and start pacing when they come in bursts."""
@@ -293,7 +319,7 @@ class Downloader:
             logger.debug("recovered after %d attempts: %s", attempts, url)
         return DownloadResult(dest, size, resumed_bytes, attempts)
 
-    def _transfer(
+    def _transfer(  # noqa: C901 - retry, budget and short-response progress paths
         self,
         url: str,
         part: Path,
@@ -310,9 +336,22 @@ class Downloader:
         # the configured retry budget. This matters for CDNs that cut every
         # response early: each Range request still advances the file.
         stalled_attempts = 0
+        started = time.monotonic()
         while True:
             if self._cancel.is_set():
                 raise _CancelledError("已中断")
+            if attempts >= _MAX_TRANSFER_ATTEMPTS:
+                raise DownloadError(
+                    f"下载失败（已达到最多 {_MAX_TRANSFER_ATTEMPTS} 次尝试的上限）",
+                    url=url,
+                    attempts=attempts,
+                )
+            if time.monotonic() - started > _MAX_TRANSFER_SECONDS:
+                raise DownloadError(
+                    f"下载失败（总耗时超过 {_MAX_TRANSFER_SECONDS:.0f} 秒上限）",
+                    url=url,
+                    attempts=attempts,
+                )
             attempts += 1
             have = part.stat().st_size if part.exists() else 0
             if expected_total is not None and have >= expected_total:
@@ -341,6 +380,11 @@ class Downloader:
                     continue
                 raise
             self._note_success()
+            have_after = part.stat().st_size if part.exists() else 0
+            if expected_total is not None and have_after < expected_total:
+                # A compliant but short 206 (or a 200 that ended early) made
+                # progress; request the remainder instead of failing at the end.
+                continue
             return attempts, resumed_bytes, recovered
 
     def _retry_delay(  # noqa: PLR0913, PLR0917 - each value is a distinct piece of transfer state
@@ -380,7 +424,7 @@ class Downloader:
         time.sleep(_FORBIDDEN_RETRY_DELAY)
         return True
 
-    def _stream_to_part(
+    def _stream_to_part(  # noqa: C901, PLR0912, PLR0915 - Range refetch and wrapped-body sharing
         self,
         url: str,
         part: Path,
@@ -390,27 +434,137 @@ class Downloader:
     ) -> int:
         """Stream into ``part``; returns how many bytes were skipped by resuming."""
         base = byte_range[0] if byte_range else 0
-        request_start = base + have
         request_end = byte_range[1] if byte_range else None
-        if request_end is not None and request_start > request_end:
-            return 0
-
-        response = self._open_stream(url, _range_headers(request_start, request_end, byte_range))
-        try:
-            status = response.status_code
-            if status == _HTTP_RANGE_NOT_SATISFIABLE:
-                # The part may already hold the whole segment: a previous run
-                # died between writing it and renaming it into place.
-                if _satisfied_part(response, have):
-                    return have
-                raise _RestartError(f"HTTP 416：已有 {have} 字节，服务器不接受该起点")
-            if status == _HTTP_PARTIAL_CONTENT:
-                _check_partial_response(response, request_start, request_end, expected_total, byte_range)
-            plan = _plan_transfer(status, have, byte_range, url)
-            progress_total = _progress_total(expected_total, status, byte_range, response)
-            return self._write_body(response, part, plan, progress_total)
-        finally:
-            response.close()
+        wrapped = self._is_known_wrapped(url)
+        skip_range = wrapped
+        refetched = False
+        while True:
+            request_start = base + (0 if skip_range else have)
+            if request_end is not None and request_start > request_end:
+                return 0
+            headers = {} if skip_range else _range_headers(request_start, request_end, byte_range)
+            response = self._open_stream(url, headers)
+            try:
+                status = response.status_code
+                if status == _HTTP_RANGE_NOT_SATISFIABLE:
+                    # The part may already hold the whole segment: a previous run
+                    # died between writing it and renaming it into place.
+                    if _satisfied_part(response, have):
+                        return have
+                    if byte_range is not None and have == 0 and not refetched and not wrapped:
+                        # Compressed wrapped bodies are smaller than their
+                        # plaintext ranges, so a server honoring Range on the
+                        # encoded bytes may answer 416. Probe the object whole
+                        # once; ordinary binaries still fail if the slice is
+                        # outside the resource.
+                        refetched = True
+                        skip_range = True
+                        continue
+                    raise _RestartError(f"HTTP 416：已有 {have} 字节，服务器不接受该起点")
+                if (
+                    status == _HTTP_PARTIAL_CONTENT
+                    and not wrapped
+                    and not refetched
+                    and _content_type(response) == "image/png"
+                ):
+                    # Range was answered on the encoded PNG body. Discard the
+                    # slice and fetch the complete object without Range once.
+                    refetched = True
+                    wrapped = True
+                    skip_range = True
+                    self._remember_wrapped(url)
+                    continue
+                chunks: Iterator[bytes] | None = None
+                if status == _HTTP_PARTIAL_CONTENT and not wrapped:
+                    chunks = _iter_response(response)
+                    prefix = b""
+                    while len(prefix) < len(PNG_SIGNATURE):
+                        try:
+                            piece = next(chunks)
+                        except StopIteration:
+                            break
+                        if piece:
+                            prefix += piece
+                    if prefix.startswith(PNG_SIGNATURE):
+                        if refetched:
+                            raise DownloadError(
+                                "服务器持续返回 PNG 包装响应的部分切片，无法取得完整编码体",
+                                url=url,
+                                status=status,
+                            ) from None
+                        refetched = True
+                        wrapped = True
+                        skip_range = True
+                        self._remember_wrapped(url)
+                        continue
+                    chunks = _prepend(prefix, chunks)
+                partial_limit: int | None = None
+                if status == _HTTP_PARTIAL_CONTENT:
+                    partial_limit = _check_partial_response(
+                        response,
+                        request_start,
+                        request_end,
+                        expected_total,
+                        byte_range,
+                        have=have,
+                    )
+                if wrapped:
+                    if status == _HTTP_PARTIAL_CONTENT:
+                        raise DownloadError(
+                            "服务器只返回了部分 PNG 包装响应，无法解码完整对象",
+                            url=url,
+                            status=status,
+                        )
+                    if status != _HTTP_OK:
+                        _plan_transfer(status, 0, None, url)
+                        raise DownloadError(f"意外的响应状态 HTTP {status}", url=url, status=status)
+                    # A wrapped object is fetched whole and sliced after decoding:
+                    # its HLS byte ranges address plaintext, not PNG bytes.
+                    plan = _Transfer(
+                        mode="wb",
+                        skip=base,
+                        take=_range_length(byte_range) if byte_range else None,
+                    )
+                    progress_total = _progress_total(expected_total, status, byte_range, response)
+                    return self._write_wrapped_png(
+                        _iter_response(response),
+                        url,
+                        part,
+                        plan,
+                        progress_total,
+                    )
+                plan = _plan_transfer(
+                    status,
+                    have,
+                    byte_range,
+                    url,
+                    partial_limit=partial_limit,
+                )
+                progress_total = _progress_total(expected_total, status, byte_range, response)
+                try:
+                    return self._write_body(
+                        response,
+                        part,
+                        plan,
+                        progress_total,
+                        status=status,
+                        url=url,
+                        chunks=chunks,
+                    )
+                except _WrappedFullBodyNeededError:
+                    if refetched:
+                        raise DownloadError(
+                            "服务器持续返回 PNG 包装响应的部分切片，无法取得完整编码体",
+                            url=url,
+                            status=status,
+                        ) from None
+                    refetched = True
+                    wrapped = True
+                    skip_range = True
+                    self._remember_wrapped(url)
+                    continue
+            finally:
+                response.close()
 
     def _open_stream(self, url: str, headers: dict[str, str]) -> httpx.Response:
         """Send a streaming GET; transport failures are worth retrying."""
@@ -420,31 +574,64 @@ class Downloader:
         except httpx.HTTPError as exc:
             raise _RetryableError(f"请求失败：{exc}") from exc
 
-    def _write_body(
+    def _write_body(  # noqa: C901, PLR0913 - response, plan and request context
         self,
         response: httpx.Response,
         part: Path,
         plan: _Transfer,
         progress_total: int | None,
+        *,
+        status: int,
+        url: str,
+        chunks: Iterator[bytes] | None = None,
     ) -> int:
         """Write the response body into ``part`` as ``plan`` describes."""
         if self._cancel.is_set():
             raise _CancelledError("已中断")
-        content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        content_type = _content_type(response)
+        if chunks is None:
+            chunks = _iter_response(response)
+        prefix = b""
         if content_type == "image/png":
-            return self._write_wrapped_png(response, part, plan, progress_total)
+            wrapped = True
+        else:
+            # Trust the PNG signature for mislabelled bodies, without buffering
+            # more than the signature before deciding how to stream them.
+            while len(prefix) < len(PNG_SIGNATURE):
+                try:
+                    chunk = next(chunks)
+                except StopIteration:
+                    break
+                if chunk:
+                    prefix += chunk
+            wrapped = prefix.startswith(PNG_SIGNATURE)
+        if wrapped:
+            self._remember_wrapped(url)
+            if plan.mode == "ab" or plan.resumed or status == _HTTP_PARTIAL_CONTENT:
+                # Range addresses encoded PNG bytes, not decoded plaintext. Let
+                # the caller re-fetch the complete wrapped object once.
+                raise _WrappedFullBodyNeededError
+            return self._write_wrapped_png(
+                _prepend(prefix, chunks),
+                url,
+                part,
+                plan,
+                progress_total,
+            )
         written = 0
-        try:
-            with part.open(plan.mode) as fh:
-                for chunk in _iter_payload(response, plan.skip, plan.take, self._read_size()):
-                    if self._cancel.is_set():
-                        raise _CancelledError("已中断")
-                    self.limiter.acquire(len(chunk))
-                    fh.write(chunk)
-                    written += len(chunk)
-                    self._notify(len(chunk), progress_total)
-        except httpx.HTTPError as exc:
-            raise _RetryableError(f"传输中断：{exc}") from exc
+        with part.open(plan.mode) as fh:
+            for chunk in _iter_payload(
+                _prepend(prefix, chunks),
+                plan.skip,
+                plan.take,
+                self._read_size(),
+            ):
+                if self._cancel.is_set():
+                    raise _CancelledError("已中断")
+                self.limiter.acquire(len(chunk))
+                fh.write(chunk)
+                written += len(chunk)
+                self._notify(len(chunk), progress_total)
 
         if written == 0:
             # A zero-byte 206 must not make an already partial file look whole.
@@ -453,32 +640,30 @@ class Downloader:
 
     def _write_wrapped_png(
         self,
-        response: httpx.Response,
+        chunks: Iterator[bytes],
+        url: str,
         part: Path,
         plan: _Transfer,
         progress_total: int | None,
     ) -> int:
-        """Read a PNG-wrapped media response and write its real payload."""
-        if plan.mode == "ab" or plan.resumed:
-            # A resume offset refers to decoded TS bytes, while Range would
-            # address encoded PNG bytes. Restart the wrapped body from zero.
-            raise _RestartError("PNG 包装的媒体不能按解码后的偏移续传")
+        """Decode a PNG-wrapped response and write its (sliced) real payload."""
+        if self._cancel.is_set():
+            raise _CancelledError("已中断")
+        written = 0
         try:
-            encoded = response.read()
-        except httpx.HTTPError as exc:
-            raise _RetryableError(f"传输中断：{exc}") from exc
-        decoded = unwrap_png(encoded)
-        if decoded is None:
-            raise DownloadError("PNG 响应没有 roUd 媒体负载", url=str(response.request.url))
-        if plan.skip or plan.take is not None:
-            end = None if plan.take is None else plan.skip + plan.take
-            decoded = decoded[plan.skip : end]
-        if not decoded:
+            decoded = _slice_chunks(iter_unwrap_png(chunks), plan.skip, plan.take)
+            with part.open("wb") as fh:
+                for chunk in decoded:
+                    if self._cancel.is_set():
+                        raise _CancelledError("已中断")
+                    self.limiter.acquire(len(chunk))
+                    fh.write(chunk)
+                    written += len(chunk)
+                    self._notify(len(chunk), progress_total)
+        except WrappedPngError as exc:
+            raise DownloadError(str(exc), url=url) from exc
+        if written == 0:
             raise _RetryableError("解码后的响应体为空")
-        self.limiter.acquire(len(decoded))
-        with part.open("wb") as fh:
-            fh.write(decoded)
-        self._notify(len(decoded), progress_total)
         return 0
 
     def download_segments(  # noqa: PLR0913 - one keyword per segment option; call sites stay explicit
@@ -584,8 +769,8 @@ class Downloader:
                 pending.task_done()
 
     def _key_ring(self, segments: list[Segment], decrypt: bool) -> KeyRing | None:
-        """Build the key cache only when the playlist actually needs decryption."""
-        if not decrypt or not any(segment.key_uri for segment in segments):
+        """Build the key cache only when segments need whole-segment AES-128."""
+        if not decrypt or not any(_is_aes128_segment(segment) for segment in segments):
             return None
         return KeyRing(self._fetch_bytes)
 
@@ -606,12 +791,17 @@ class Downloader:
         result = job.result
         existing = target.stat().st_size if target.exists() else 0
         expected = _range_length(segment.byte_range) if segment.byte_range else None
-        encrypted = bool(segment.key_uri and job.keys is not None)
-        if existing and (expected is None or existing == expected):
-            with job.lock:
-                result.skipped += 1
-            job.tracker.add_segment(existing)
-            return
+        encrypted = job.keys is not None and _is_aes128_segment(segment)
+        if existing:
+            if encrypted:
+                complete = _plaintext_complete(target, expected)
+            else:
+                complete = expected is None or existing == expected
+            if complete:
+                with job.lock:
+                    result.skipped += 1
+                job.tracker.add_segment(existing)
+                return
         if encrypted:
             try:
                 size = self._download_encrypted(segment, target, job.keys, job.sequence_base)
@@ -667,11 +857,29 @@ class Downloader:
         return target.stat().st_size if target.exists() else 0
 
     def _fetch_bytes(self, url: str) -> bytes:
-        """Fetch a small resource (an AES key) with the task's headers."""
-        response = self._client.get(url)
-        if response.status_code >= _HTTP_ERROR_THRESHOLD:
-            raise DecryptError(f"获取解密密钥失败：HTTP {response.status_code}")
-        return response.content
+        """Fetch a small resource (an AES key), retrying transient failures."""
+        retries = max(0, self.settings.retries)
+        last_error = ""
+        last_status: int | None = None
+        for attempt in range(retries + 1):
+            try:
+                response = self._client.get(url)
+                status = response.status_code
+                if status in RETRYABLE_STATUS:
+                    last_error = f"HTTP {status}"
+                    last_status = status
+                elif status >= _HTTP_ERROR_THRESHOLD:
+                    raise DecryptError(f"获取解密密钥失败：HTTP {status}", status=status)
+                else:
+                    return response.content
+            except httpx.HTTPError as exc:
+                last_error = str(exc)
+                last_status = None
+            if attempt >= retries:
+                break
+            time.sleep(RETRY_BACKOFF * (2**attempt))
+        message = f"获取解密密钥失败（已重试 {retries} 次）：{last_error}"
+        raise DecryptError(message, status=last_status)
 
     def _read_size(self) -> int:
         """Read granularity: smaller reads when throttling for smooth pacing."""
@@ -689,19 +897,31 @@ class Downloader:
             self.on_progress(ProgressEvent(bytes_done=self.bytes_done, bytes_total=expected_total))
 
 
-def _iter_payload(response: httpx.Response, skip: int, take: int | None, chunk_size: int) -> Iterator[bytes]:
-    """Yield body bytes as they arrive, dropping the first ``skip``.
+def _iter_response(response: httpx.Response) -> Iterator[bytes]:
+    """Yield network chunks, turning httpx stream errors into retryable errors."""
+    try:
+        yield from response.iter_bytes()
+    except httpx.HTTPError as exc:
+        raise _RetryableError(f"传输中断：{exc}") from exc
 
-    ``take`` caps how many bytes are wanted. ``chunk_size`` is retained for
-    callers (and tests), but the response is deliberately not regrouped into
-    fixed-size chunks: httpx buffers an incomplete group and drops it when a
-    server cuts the connection mid-body. Writing every network chunk means the
-    next Range request can resume from the bytes that actually reached disk.
-    """
-    del chunk_size
+
+def _content_type(response: httpx.Response) -> str:
+    """Return the response media type without parameters."""
+    return response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+
+
+def _prepend(prefix: bytes, chunks: Iterator[bytes]) -> Iterator[bytes]:
+    """Yield ``prefix`` (when non-empty) followed by ``chunks``."""
+    if prefix:
+        yield prefix
+    yield from chunks
+
+
+def _slice_chunks(chunks: Iterable[bytes], skip: int, take: int | None) -> Iterator[bytes]:
+    """Yield chunk bytes after dropping ``skip`` bytes, then at most ``take``."""
     position = 0
     remaining = take
-    for chunk in response.iter_bytes():
+    for chunk in chunks:
         if not chunk:
             continue
         start = position
@@ -712,11 +932,63 @@ def _iter_payload(response: httpx.Response, skip: int, take: int | None, chunk_s
         if not data:
             continue
         if remaining is not None:
+            if remaining <= 0:
+                return
             if len(data) >= remaining:
                 yield data[:remaining]
                 return
             remaining -= len(data)
         yield data
+
+
+def _iter_payload(chunks: Iterable[bytes], skip: int, take: int | None, chunk_size: int) -> Iterator[bytes]:
+    """Yield body bytes as they arrive, dropping the first ``skip``.
+
+    ``take`` caps how many bytes are wanted. ``chunk_size`` is retained for
+    callers (and tests), but the response is deliberately not regrouped into
+    fixed-size chunks: httpx buffers an incomplete group and drops it when a
+    server cuts the connection mid-body. Writing every network chunk means the
+    next Range request can resume from the bytes that actually reached disk.
+    """
+    del chunk_size
+    yield from _slice_chunks(chunks, skip, take)
+
+
+def _is_aes128_segment(segment: Segment) -> bool:
+    """Return whether whole-segment AES-128 decryption applies to ``segment``.
+
+    HLS parsing stores the key method in ``extra['encryption']``; only
+    ``AES-128`` is whole-segment AES-CBC. Segments built by older callers with
+    only ``key_uri`` keep the historical decryption behaviour.
+    """
+    if not segment.key_uri:
+        return False
+    method = segment.extra.get("encryption")
+    return method == "AES-128" or method is None
+
+
+def _plaintext_complete(target: Path, cipher_length: int | None) -> bool:
+    """Return whether ``target`` is a complete decrypted AES-128 segment.
+
+    Decryption writes the plaintext atomically. A pre-existing ciphertext (or
+    partial file) is rejected by its length relative to the ciphertext range
+    and by the TS/fMP4 container sniff, so it is re-downloaded instead of being
+    wrongly skipped.
+    """
+    try:
+        size = target.stat().st_size
+    except OSError:
+        return False
+    if size <= 0:
+        return False
+    if cipher_length is not None and not cipher_length - _AES_BLOCK_SIZE <= size < cipher_length:
+        return False
+    try:
+        with target.open("rb") as fh:
+            prefix = fh.read(8)
+    except OSError:
+        return False
+    return looks_like_plaintext(prefix)
 
 
 def _content_range_total(value: str | None) -> int | None:
@@ -749,17 +1021,39 @@ def _parse_content_range(value: str) -> tuple[int, int, int | None] | None:
     return start, end, total
 
 
-def _check_partial_response(
+def _check_partial_response(  # noqa: C901, PLR0912, PLR0913 - distinct response bounds
     response: httpx.Response,
     request_start: int,
     request_end: int | None,
     expected_total: int | None,
     byte_range: tuple[int, int] | None,
-) -> None:
-    """Reject a 206 whose declared byte range is not the requested slice."""
+    *,
+    have: int = 0,
+) -> int:
+    """Validate a 206 and return the maximum number of body bytes to write.
+
+    A missing ``Content-Range`` is tolerated only when the body can still be
+    bounded by the requested range, the remaining expected size, or a finite
+    ``Content-Length``; otherwise the non-compliant response is rejected
+    instead of allowing an unbounded body to be written.
+    """
     raw = response.headers.get("content-range")
+    remaining = None if expected_total is None else max(0, expected_total - have)
     if raw is None:
-        return  # some non-compliant CDNs omit it; retain the old lenient path
+        if request_end is not None:
+            limit = request_end - request_start + 1
+        elif remaining is not None:
+            limit = remaining
+        else:
+            declared = response.headers.get("content-length")
+            if declared is None or not declared.isdigit():
+                raise _RetryableError("206 响应缺少 Content-Range，无法确认响应范围")
+            limit = int(declared)
+        if remaining is not None:
+            limit = min(limit, remaining)
+        if limit <= 0:
+            raise _RetryableError("206 响应没有可写入的数据范围")
+        return limit
     parsed = _parse_content_range(raw)
     if parsed is None:
         raise _RetryableError(f"服务器返回了无效的 Content-Range：{raw!r}")
@@ -775,6 +1069,10 @@ def _check_partial_response(
     declared = response.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) != end - start + 1:
         raise _RetryableError(f"206 响应的 Content-Length 与 Content-Range 不一致：{raw}")
+    limit = end - start + 1
+    if remaining is not None:
+        limit = min(limit, remaining)
+    return limit
 
 
 def _range_length(byte_range: tuple[int, int]) -> int:
@@ -798,6 +1096,8 @@ def _plan_transfer(
     have: int,
     byte_range: tuple[int, int] | None,
     url: str,
+    *,
+    partial_limit: int | None = None,
 ) -> _Transfer:
     """Decide how the body of a response must be written into the part file."""
     if status in RETRYABLE_STATUS:
@@ -805,7 +1105,11 @@ def _plan_transfer(
     if status >= _HTTP_ERROR_THRESHOLD:
         raise DownloadError(f"HTTP {status}", url=url, status=status)
     if status == _HTTP_PARTIAL_CONTENT:
-        return _Transfer(mode="ab" if have else "wb", resumed=have or 0)
+        return _Transfer(
+            mode="ab" if have else "wb",
+            take=partial_limit,
+            resumed=have or 0,
+        )
     if status == _HTTP_OK:
         if byte_range is None:
             # Plain request, or Range ignored: the body starts at 0.

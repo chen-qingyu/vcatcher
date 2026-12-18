@@ -21,6 +21,8 @@ from vcatcher.download.limiter import RateLimiter
 from vcatcher.models import Segment
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from vcatcher.download.progress import ProgressEvent
 
 PAYLOAD = bytes(range(256)) * 16  # 4 KiB, deterministic
@@ -746,3 +748,739 @@ def test_progress_tracker_emits_between_segments() -> None:
     settled = len(events)
     time.sleep(0.08)
     assert len(events) == settled
+
+
+# ---- PNG(roUd) wrapping, ranges and resource limits -----------------------
+
+
+def _stream_response(status: int, headers: dict[str, str], body: bytes, url: str) -> httpx.Response:
+    """Build an httpx response that streams ``body`` without adding Content-Length."""
+    return httpx.Response(
+        status,
+        headers=headers,
+        stream=httpx.ByteStream(body),
+        request=httpx.Request("GET", url),
+    )
+
+
+def test_unwrap_png_rejects_oversized_encoded_and_decoded_bodies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vcatcher.media import wrapped as wrapped_module
+    from vcatcher.media.wrapped import WrappedPngTooLargeError, unwrap_png
+
+    payload = b"payload-" * 1024
+    encoded = png_wrapped(payload, compressed=True)
+    assert unwrap_png(encoded) == payload
+    assert unwrap_png(encoded, max_encoded_bytes=len(encoded), max_decoded_bytes=len(payload)) == payload
+
+    with pytest.raises(WrappedPngTooLargeError):
+        unwrap_png(encoded, max_encoded_bytes=len(encoded) - 1)
+    with pytest.raises(WrappedPngTooLargeError):
+        unwrap_png(encoded, max_decoded_bytes=len(payload) - 1)
+
+    monkeypatch.setattr(wrapped_module, "DEFAULT_MAX_DECODED_BYTES", len(payload) - 1)
+    with pytest.raises(WrappedPngTooLargeError):
+        unwrap_png(encoded)
+
+
+def test_iter_unwrap_png_streams_in_chunks_and_enforces_limits() -> None:
+    from vcatcher.media.wrapped import WrappedPngError, WrappedPngTooLargeError, iter_unwrap_png
+
+    payload = b"\x47" + _payload(4096)
+    encoded = png_wrapped(payload, compressed=True)
+    chunks = [encoded[index : index + 7] for index in range(0, len(encoded), 7)]
+
+    assert b"".join(iter_unwrap_png(chunks)) == payload
+    with pytest.raises(WrappedPngTooLargeError):
+        b"".join(iter_unwrap_png(chunks, max_decoded_bytes=len(payload) - 1))
+    with pytest.raises(WrappedPngTooLargeError):
+        b"".join(iter_unwrap_png(chunks, max_encoded_bytes=len(encoded) - 1))
+    with pytest.raises(WrappedPngError):
+        b"".join(iter_unwrap_png([b"\x89PNG\r\n\x1a\nnot really a png"]))
+    with pytest.raises(WrappedPngError):
+        b"".join(iter_unwrap_png([b"not a png"]))
+
+
+@pytest.mark.parametrize(
+    ("limit_name", "compressed", "limit"),
+    [
+        ("DEFAULT_MAX_DECODED_BYTES", True, 1024),
+        ("DEFAULT_MAX_ENCODED_BYTES", False, -1),
+    ],
+)
+def test_png_wrapped_download_uses_default_limits_and_reports_explicit_error(  # noqa: PLR0913, PLR0917
+    server,
+    settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit_name: str,
+    compressed: bool,
+    limit: int,
+) -> None:
+    from vcatcher.media import wrapped as wrapped_module
+
+    payload = b"\x47" + _payload(100_000)
+    encoded = png_wrapped(payload, compressed=compressed)
+    monkeypatch.setattr(wrapped_module, limit_name, len(encoded) - 1 if limit < 0 else limit)
+    path = "/v/too-big.png"
+    server.state.add(path, encoded)
+    server.state.content_types[path] = "image/png"
+    dest = tmp_path / "too-big.ts"
+
+    with downloader(settings) as dl, pytest.raises(DownloadError) as info:
+        dl.download_file(server.url(path), dest)
+
+    assert "上限" in str(info.value)
+    assert not dest.exists()
+    assert server.state.count(path) == 1
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_png_wrapped_byte_range_uses_plaintext_offsets_when_range_is_honored(
+    server, settings, tmp_path: Path, *, compressed: bool
+) -> None:
+    plain = b"\x47" + PAYLOAD[1:]
+    path = "/v/wrapped-range.png"
+    server.state.add(path, png_wrapped(plain, compressed=compressed))
+    server.state.content_types[path] = "image/png"
+    dest = tmp_path / "wrapped-range.ts"
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url(path), dest, byte_range=(1000, 1999))
+
+    assert dest.read_bytes() == plain[1000:2000]
+    assert result.bytes_written == 1000
+    requests = server.state.requests_for(path)
+    assert [item.get("range") for item in requests] == ["bytes=1000-1999", None]
+    assert not dest.with_name(dest.name + ".part").exists()
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_png_wrapped_byte_range_slices_decoded_payload_when_range_is_ignored(
+    server, settings, tmp_path: Path, *, compressed: bool
+) -> None:
+    plain = b"\x47" + PAYLOAD[1:]
+    path = "/v/wrapped-ignored-range.png"
+    server.state.add(path, png_wrapped(plain, compressed=compressed))
+    server.state.content_types[path] = "image/png"
+    server.state.ignore_range = True
+    dest = tmp_path / "wrapped-ignored-range.ts"
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url(path), dest, byte_range=(1000, 1999))
+
+    assert dest.read_bytes() == plain[1000:2000]
+    assert result.bytes_written == 1000
+    requests = server.state.requests_for(path)
+    assert len(requests) == 1
+    assert requests[0]["range"] == "bytes=1000-1999"
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_png_wrapped_init_and_segment_byte_ranges(
+    server, settings, tmp_path: Path, *, compressed: bool
+) -> None:
+    plain = b"\x47" + _payload(4096)
+    path = "/m/wrapped-media.mp4"
+    server.state.add(path, png_wrapped(plain, compressed=compressed))
+    server.state.content_types[path] = "image/png"
+    init = Segment(idx=-1, url=server.url(path), byte_range=(0, 127))
+    segments = [Segment(idx=0, url=server.url(path), byte_range=(128, 1151))]
+    out = tmp_path / "wrapped-m"
+
+    with downloader(settings) as dl:
+        result = dl.download_segments(segments, out, init=init)
+
+    assert result.ok
+    assert result.files == [out / "init.mp4", out / "00000.mp4"]
+    assert (out / "init.mp4").read_bytes() == plain[:128]
+    assert (out / "00000.mp4").read_bytes() == plain[128:1152]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "video/mp2t"])
+def test_png_wrapped_wrong_content_type_is_detected_by_signature(
+    server, settings, tmp_path: Path, *, compressed: bool, content_type: str
+) -> None:
+    plain = b"\x47" + PAYLOAD[1:]
+    path = "/v/mislabeled.bin"
+    server.state.add(path, png_wrapped(plain, compressed=compressed))
+    server.state.content_types[path] = content_type
+    dest = tmp_path / "mislabeled.ts"
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url(path), dest)
+
+    assert dest.read_bytes() == plain
+    assert result.bytes_written == len(plain)
+    assert server.state.count(path) == 1
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_png_wrapped_wrong_content_type_with_range_from_zero(
+    server, settings, tmp_path: Path, *, compressed: bool
+) -> None:
+    plain = b"\x47" + PAYLOAD[1:]
+    path = "/v/mislabeled-ranged.bin"
+    server.state.add(path, png_wrapped(plain, compressed=compressed))
+    server.state.content_types[path] = "application/octet-stream"
+    dest = tmp_path / "mislabeled-ranged.ts"
+
+    with downloader(settings) as dl:
+        result = dl.download_file(server.url(path), dest, byte_range=(0, 999))
+
+    assert dest.read_bytes() == plain[:1000]
+    assert result.bytes_written == 1000
+    requests = server.state.requests_for(path)
+    assert [item.get("range") for item in requests] == ["bytes=0-999", None]
+
+
+def test_png_wrapped_wrong_content_type_later_ranges_remember_the_url(
+    server, settings, tmp_path: Path
+) -> None:
+    plain = b"\x47" + _payload(2048)
+    path = "/v/mislabeled-shared.bin"
+    server.state.add(path, png_wrapped(plain, compressed=True))
+    server.state.content_types[path] = "application/octet-stream"
+    segments = [
+        Segment(idx=0, url=server.url(path), byte_range=(0, 1023)),
+        Segment(idx=1, url=server.url(path), byte_range=(1024, 2047)),
+    ]
+    out = tmp_path / "shared-wrapped"
+
+    with downloader(settings) as dl:
+        result = dl.download_segments(segments, out, workers=1)
+
+    assert result.ok
+    assert (out / "00000.bin").read_bytes() == plain[:1024]
+    assert (out / "00001.bin").read_bytes() == plain[1024:2048]
+    requests = server.state.requests_for(path)
+    # The first range probes with Range, detects PNG magic, then refetches whole.
+    # The second range already knows the URL is wrapped and skips Range entirely.
+    assert [item.get("range") for item in requests] == ["bytes=0-1023", None, None]
+
+
+def test_png_wrapped_persistent_206_fails_without_endless_refetch(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plain = b"\x47" + PAYLOAD[1:]
+    encoded = png_wrapped(plain)
+    url = "https://cdn.example/v/always-partial.png"
+    dest = tmp_path / "always-partial.ts"
+    seen_ranges: list[str | None] = []
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, headers: dict[str, str]) -> httpx.Response:
+            seen_ranges.append(headers.get("Range"))
+            return httpx.Response(
+                206,
+                headers={
+                    "content-type": "image/png",
+                    "content-range": f"bytes 0-{len(encoded) - 1}/{len(encoded)}",
+                },
+                content=encoded,
+                request=httpx.Request("GET", url),
+            )
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        with pytest.raises(DownloadError) as info:
+            dl.download_file(url, dest)
+
+    assert seen_ranges == [None, None]
+    assert "PNG" in str(info.value)
+    assert not dest.exists()
+
+
+def test_png_wrapped_wrong_content_type_resume_restarts_whole(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plain = b"\x47" + PAYLOAD[1:]
+    encoded = png_wrapped(plain)
+    url = "https://cdn.example/v/mislabeled-resume.bin"
+    dest = tmp_path / "mislabeled-resume.ts"
+    calls: list[str | None] = []
+
+    class _CutStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield encoded[: 17 + 100]
+            raise httpx.ReadError("cut", request=httpx.Request("GET", url))
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, headers: dict[str, str]) -> httpx.Response:
+            calls.append(headers.get("Range"))
+            if len(calls) == 1:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/octet-stream"},
+                    stream=_CutStream(),
+                    request=httpx.Request("GET", url),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/octet-stream"},
+                content=encoded,
+                request=httpx.Request("GET", url),
+            )
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        result = dl.download_file(url, dest)
+
+    assert dest.read_bytes() == plain
+    assert result.bytes_written == len(plain)
+    assert result.attempts == 2
+    assert calls == [None, None]
+
+
+# ---- AES-128 resume, method dispatch and key-retry behaviour --------------
+
+
+@pytest.mark.parametrize("stale_kind", ["ciphertext", "partial", "foreign"])
+def test_aes128_byte_range_does_not_skip_stale_or_partial_file(
+    server, settings, tmp_path: Path, *, stale_kind: str
+) -> None:
+    key = bytes(range(16))
+    iv = bytes(range(16, 32))
+    plain = b"\x47" + _payload(188 * 8)
+    ciphertext = _encrypt(plain, key, iv)
+    path = f"/enc-stale/{stale_kind}.ts"
+    key_path = "/enc-stale/key.bin"
+    server.state.add(path, ciphertext)
+    server.state.add(key_path, key)
+    segment = Segment(
+        idx=0,
+        url=server.url(path),
+        byte_range=(0, len(ciphertext) - 1),
+        key_uri=server.url(key_path),
+        iv="0x" + iv.hex(),
+        extra={"encryption": "AES-128"},
+    )
+    out = tmp_path / f"enc-stale-{stale_kind}"
+    out.mkdir()
+    target = out / "00000.ts"
+    if stale_kind == "ciphertext":
+        target.write_bytes(ciphertext)
+    elif stale_kind == "partial":
+        target.write_bytes(plain[: len(plain) // 2])
+    else:
+        target.write_bytes(b"not-a-media-container" * ((len(plain) // 22) + 1))
+
+    with Downloader(settings.download) as dl:
+        result = dl.download_segments([segment], out, decrypt=True)
+
+    assert result.ok and result.decrypted == 1
+    assert target.read_bytes() == plain
+    assert server.state.count(key_path) == 1
+
+
+def test_aes128_byte_range_skips_existing_plaintext_without_key_or_cipher_requests(
+    server, settings, tmp_path: Path
+) -> None:
+    key = bytes(range(16))
+    iv = bytes(range(16, 32))
+    plain = b"\x47" + _payload(188 * 8)
+    ciphertext = _encrypt(plain, key, iv)
+    path = "/enc-skip-range/0.ts"
+    key_path = "/enc-skip-range/key.bin"
+    server.state.add(path, ciphertext)
+    server.state.add(key_path, key)
+    segment = Segment(
+        idx=0,
+        url=server.url(path),
+        byte_range=(0, len(ciphertext) - 1),
+        key_uri=server.url(key_path),
+        iv="0x" + iv.hex(),
+        extra={"encryption": "AES-128"},
+    )
+    out = tmp_path / "enc-skip-range"
+    out.mkdir()
+    (out / "00000.ts").write_bytes(plain)
+
+    with Downloader(settings.download) as dl:
+        result = dl.download_segments([segment], out, decrypt=True)
+
+    assert result.ok and result.skipped == 1
+    assert result.decrypted == 0 and result.completed == 0
+    assert server.state.count(path) == 0
+    assert server.state.count(key_path) == 0
+
+
+def test_aes128_byte_range_rerun_skips_plaintext_without_network(server, settings, tmp_path: Path) -> None:
+    key = bytes(range(16))
+    iv = bytes(range(16, 32))
+    plain = b"\x47" + _payload(188 * 8)
+    ciphertext = _encrypt(plain, key, iv)
+    path = "/enc-rerun/0.ts"
+    key_path = "/enc-rerun/key.bin"
+    server.state.add(path, ciphertext)
+    server.state.add(key_path, key)
+    segment = Segment(
+        idx=0,
+        url=server.url(path),
+        byte_range=(0, len(ciphertext) - 1),
+        key_uri=server.url(key_path),
+        iv="0x" + iv.hex(),
+        extra={"encryption": "AES-128"},
+    )
+    out = tmp_path / "enc-rerun"
+
+    with Downloader(settings.download) as dl:
+        first = dl.download_segments([segment], out, decrypt=True)
+    assert first.ok and first.decrypted == 1
+    assert (out / "00000.ts").read_bytes() == plain
+    requests_before = len(server.state.requests)
+
+    with Downloader(settings.download) as dl:
+        again = dl.download_segments([segment], out, decrypt=True)
+
+    assert again.ok and again.skipped == 1
+    assert again.decrypted == 0 and again.completed == 0
+    assert len(server.state.requests) == requests_before
+
+
+def test_sample_aes_segment_is_not_sent_to_cbc_or_rejected_as_drm(server, settings, tmp_path: Path) -> None:
+    raw = b"\x47" + _payload(4096)
+    key = bytes(range(16))
+    path = "/sample-aes/0.ts"
+    key_path = "/sample-aes/key.bin"
+    server.state.add(path, raw)
+    server.state.add(key_path, key)
+    segment = Segment(
+        idx=0,
+        url=server.url(path),
+        key_uri=server.url(key_path),
+        iv="0x" + "00" * 16,
+        extra={"encryption": "SAMPLE-AES", "drm": True},
+    )
+    out = tmp_path / "sample-aes"
+
+    with Downloader(settings.download) as dl:
+        assert dl._key_ring([segment], True) is None
+        result = dl.download_segments([segment], out, decrypt=True)
+
+    assert result.ok and result.completed == 1 and result.decrypted == 0
+    assert (out / "00000.ts").read_bytes() == raw
+    assert server.state.count(key_path) == 0
+
+
+@pytest.mark.parametrize("status", [408, 425, 429, 500, 503, 599])
+def test_key_fetch_retries_retryable_status_then_succeeds(server, settings, status: int) -> None:
+    key = bytes(range(16))
+    path = f"/key/retry-{status}.bin"
+    server.state.add(path, key)
+    server.state.fail_next(path, 2, status=status)
+
+    with downloader(settings) as dl:
+        assert dl._fetch_bytes(server.url(path)) == key
+
+    assert server.state.count(path) == 3
+
+
+@pytest.mark.parametrize("error_kind", ["connect", "timeout"])
+def test_key_fetch_retries_transport_errors_then_succeeds(
+    server, settings, monkeypatch: pytest.MonkeyPatch, *, error_kind: str
+) -> None:
+    key = bytes(range(16))
+    path = f"/key/transport-{error_kind}.bin"
+    server.state.add(path, key)
+    real_get = httpx.Client.get
+    calls = {"count": 0}
+
+    def flaky_get(self: httpx.Client, url: str, *args: object, **kwargs: object) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] <= 2:
+            request = httpx.Request("GET", url)
+            if error_kind == "connect":
+                raise httpx.ConnectError("boom", request=request)
+            raise httpx.ReadTimeout("slow", request=request)
+        return real_get(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "get", flaky_get)
+    with downloader(settings) as dl:
+        assert dl._fetch_bytes(server.url(path)) == key
+
+    assert calls["count"] == 3
+    assert server.state.count(path) == 1
+
+
+def test_key_fetch_uses_exponential_backoff(server, settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = bytes(range(16))
+    path = "/key/backoff.bin"
+    server.state.add(path, key)
+    server.state.fail_next(path, 2, status=503)
+    delays: list[float] = []
+    monkeypatch.setattr(client_module, "RETRY_BACKOFF", 0.75)
+    monkeypatch.setattr(client_module.time, "sleep", delays.append)
+
+    with downloader(settings) as dl:
+        assert dl._fetch_bytes(server.url(path)) == key
+
+    assert delays == pytest.approx([0.75, 1.5])
+    assert server.state.count(path) == 3
+
+
+def test_key_fetch_exhaustion_is_decrypt_error_with_status(server, settings) -> None:
+    key = bytes(range(16))
+    path = "/key/down.bin"
+    server.state.add(path, key)
+    server.state.fail_next(path, 99, status=503)
+    settings.download.retries = 2
+
+    with downloader(settings) as dl, pytest.raises(DecryptError) as info:
+        dl._fetch_bytes(server.url(path))
+
+    assert info.value.status == 503
+    assert "503" in str(info.value)
+    assert server.state.count(path) == 3
+
+
+def test_aes128_parallel_segments_share_retried_key(server, settings, tmp_path: Path) -> None:
+    key = bytes(range(16))
+    iv = bytes(range(16, 32))
+    plain = b"\x47" + _payload(188 * 8)
+    ciphertext = _encrypt(plain, key, iv)
+    key_path = "/enc-parallel/key.bin"
+    server.state.add(key_path, key)
+    server.state.fail_next(key_path, 1, status=503)
+    segments = []
+    for index in range(4):
+        path = f"/enc-parallel/{index}.ts"
+        server.state.add(path, ciphertext)
+        segments.append(
+            Segment(
+                idx=index,
+                url=server.url(path),
+                key_uri=server.url(key_path),
+                iv="0x" + iv.hex(),
+                extra={"encryption": "AES-128"},
+            )
+        )
+    out = tmp_path / "enc-parallel"
+
+    with Downloader(settings.download) as dl:
+        result = dl.download_segments(segments, out, workers=4, decrypt=True)
+
+    assert result.ok and result.decrypted == 4
+    assert [(out / f"{index:05d}.ts").read_bytes() for index in range(4)] == [plain] * 4
+    # One failed key request plus one successful retry; the rest hit KeyRing's cache.
+    assert server.state.count(key_path) == 2
+
+
+# ---- 206 range boundaries and transfer budgets ----------------------------
+
+
+def test_206_without_content_range_is_capped_by_requested_range(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _payload(200)
+    url = "https://cdn.example/v/legacy-no-range-header.bin"
+    dest = tmp_path / "legacy-no-range-header.bin"
+    seen: list[dict[str, str]] = []
+    oversent = payload[10:20] + b"oversent" * 1000
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, headers: dict[str, str]) -> httpx.Response:
+            seen.append(headers)
+            return _stream_response(206, {}, oversent, url)
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        result = dl.download_file(url, dest, byte_range=(10, 19))
+
+    assert dest.read_bytes() == payload[10:20]
+    assert result.bytes_written == 10
+    assert [item.get("Range") for item in seen] == ["bytes=10-19"]
+
+
+def test_206_without_content_range_and_without_bound_is_rejected(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings.download.retries = 0
+    url = "https://cdn.example/v/unbounded-206.bin"
+    dest = tmp_path / "unbounded-206.bin"
+    calls = {"count": 0}
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, _headers: dict[str, str]) -> httpx.Response:
+            calls["count"] += 1
+            return _stream_response(206, {}, b"unbounded body", url)
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        with pytest.raises(DownloadError) as info:
+            dl.download_file(url, dest)
+
+    assert calls["count"] == 1
+    assert "Content-Range" in str(info.value)
+    assert not dest.exists()
+
+
+def test_206_oversent_body_is_capped_by_content_range(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _payload(200)
+    url = "https://cdn.example/v/oversent-206.bin"
+    dest = tmp_path / "oversent-206.bin"
+    body = payload + b"Z" * 100_000
+    calls: list[dict[str, str]] = []
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, headers: dict[str, str]) -> httpx.Response:
+            calls.append(headers)
+            return _stream_response(206, {"content-range": "bytes 0-99/200"}, body, url)
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        result = dl.download_file(url, dest, byte_range=(0, 99))
+
+    assert dest.read_bytes() == payload[:100]
+    assert result.bytes_written == 100
+    assert len(calls) == 1
+
+
+def test_short_206_is_resumed_until_requested_range_is_complete(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _payload(1000)
+    url = "https://cdn.example/v/short-206.bin"
+    dest = tmp_path / "short-206.bin"
+    seen: list[str | None] = []
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, headers: dict[str, str]) -> httpx.Response:
+            range_header = headers.get("Range")
+            seen.append(range_header)
+            if range_header == "bytes=200-699":
+                body = payload[200:400]
+                content_range = "bytes 200-399/1000"
+            elif range_header == "bytes=400-699":
+                body = payload[400:700]
+                content_range = "bytes 400-699/1000"
+            else:
+                raise AssertionError(f"unexpected Range header: {range_header!r}")
+            return httpx.Response(
+                206,
+                headers={"content-range": content_range, "content-length": str(len(body))},
+                content=body,
+                request=httpx.Request("GET", url),
+            )
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        result = dl.download_file(url, dest, byte_range=(200, 699))
+
+    assert seen == ["bytes=200-699", "bytes=400-699"]
+    assert dest.read_bytes() == payload[200:700]
+    assert result.bytes_written == 500
+    assert result.resumed_bytes == 200
+
+
+def test_206_unknown_expected_total_keeps_received_size_semantics(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _payload(200)
+    url = "https://cdn.example/v/no-expected-total-206.bin"
+    dest = tmp_path / "no-expected-total-206.bin"
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, _headers: dict[str, str]) -> httpx.Response:
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-99/200"},
+                content=payload[:100],
+                request=httpx.Request("GET", url),
+            )
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        result = dl.download_file(url, dest)
+
+    assert dest.read_bytes() == payload[:100]
+    assert result.bytes_written == 100
+
+
+def test_transfer_stops_at_total_attempt_budget_even_with_progress(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _payload(10)
+    url = "https://cdn.example/v/trickle.bin"
+    dest = tmp_path / "trickle.bin"
+    monkeypatch.setattr(client_module, "_MAX_TRANSFER_ATTEMPTS", 3)
+    calls: list[dict[str, str]] = []
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, headers: dict[str, str]) -> httpx.Response:
+            index = len(calls)
+            calls.append(headers)
+            return httpx.Response(
+                206,
+                headers={
+                    "content-range": f"bytes {index}-{index}/10",
+                    "content-length": "1",
+                },
+                content=payload[index : index + 1],
+                request=httpx.Request("GET", url),
+            )
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        with pytest.raises(DownloadError) as info:
+            dl.download_file(url, dest, expected_size=len(payload))
+
+    assert len(calls) == 3
+    assert "上限" in str(info.value)
+    part = dest.with_name(dest.name + ".part")
+    assert part.read_bytes() == payload[:3]
+    assert not dest.exists()
+
+
+def test_transfer_stops_at_total_time_budget_even_with_progress(
+    settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    payload = _payload(10)
+    url = "https://cdn.example/v/trickle-time.bin"
+    dest = tmp_path / "trickle-time.bin"
+    monkeypatch.setattr(client_module, "_MAX_TRANSFER_ATTEMPTS", 100)
+    monkeypatch.setattr(client_module, "_MAX_TRANSFER_SECONDS", 3)
+    clock = {"now": 0.0}
+
+    def monotonic() -> float:
+        clock["now"] += 1.0
+        return clock["now"]
+
+    monkeypatch.setattr(
+        client_module,
+        "time",
+        SimpleNamespace(monotonic=monotonic, sleep=lambda _seconds: None),
+    )
+    calls: list[dict[str, str]] = []
+
+    with downloader(settings) as dl:
+
+        def fake_open(_url: str, headers: dict[str, str]) -> httpx.Response:
+            index = len(calls)
+            calls.append(headers)
+            return httpx.Response(
+                206,
+                headers={
+                    "content-range": f"bytes {index}-{index}/10",
+                    "content-length": "1",
+                },
+                content=payload[index : index + 1],
+                request=httpx.Request("GET", url),
+            )
+
+        monkeypatch.setattr(dl, "_open_stream", fake_open)
+        with pytest.raises(DownloadError) as info:
+            dl.download_file(url, dest, expected_size=len(payload))
+
+    assert "耗时" in str(info.value)
+    assert clock["now"] > 3
+    assert 0 < len(calls) < len(payload)
+    part = dest.with_name(dest.name + ".part")
+    assert part.read_bytes() == payload[: len(calls)]
+    assert not dest.exists()
