@@ -790,6 +790,23 @@ class TaskPipeline:
                 + (f" · {info.width}x{info.height}" if info.width else "")
                 + ("" if info.has_audio else " · 无音轨"),
             )
+            hls = task.extra.get("hls")
+            is_live = bool(task.extra.get("live")) or (isinstance(hls, dict) and hls.get("end_list") is False)
+            expected = task.effective_duration
+            if (
+                not is_live
+                and expected
+                and info.duration < expected
+                and not _durations_match(expected, info.duration)
+            ):
+                # Defensive only: failed segments already fail the batch. This
+                # catches a bad/short segment that was accepted as successful.
+                self._log(
+                    task,
+                    f"校验警告：成品时长 {human_duration(info.duration)} 明显短于预期 "
+                    f"{human_duration(expected)}，可能有坏段或被跳过的内容",
+                    "WARNING",
+                )
 
     def _log(self, task: MediaTask, message: str, level: str = "INFO") -> None:
         level_no = _LEVELS.get(level, logging.INFO)
