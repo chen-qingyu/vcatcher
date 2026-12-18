@@ -1,9 +1,14 @@
 """SQLite persistence for media tasks and per-task log lines.
 
-The schema is created on first use; there is no upgrade path, so a schema
-change means deleting ``tasks.db`` and starting over.
+Writers merge fields instead of replacing whole rows. Every task handed out by
+the store remembers the snapshot it was loaded from, so ``upsert_task`` and
+``save_task`` only apply what that particular object changed and keep fields
+another connection wrote meanwhile. The read-merge-write cycle runs inside a
+``BEGIN IMMEDIATE`` transaction, which serialises writers across threads and
+processes without changing the on-disk schema.
 """
 
+import copy
 import json
 import sqlite3
 from contextlib import contextmanager
@@ -52,23 +57,247 @@ CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, id);
 
 _JSON_FIELDS = ("headers", "cookies", "segments", "extra")
 
+_MISSING = object()
+_ACTIVE_STATUSES = {TaskStatus.DOWNLOADING.value, TaskStatus.MERGING.value}
+_DISCOVERY_STATUSES = {TaskStatus.DISCOVERED.value, TaskStatus.READY.value}
+_SCALAR_FIELDS = ("url", "kind", "mime", "page_url", "title", "source", "segments", "size_bytes")
+_MAPPING_FIELDS = ("headers", "cookies", "extra")
 
-def _to_row(task: MediaTask) -> dict[str, Any]:
-    row = task.to_row()
+_INSERT_TASK = """
+INSERT INTO tasks (id, url, kind, status, mime, page_url, title, size_bytes,
+                   source, headers, cookies, segments, output_path, error,
+                   extra, created_at, updated_at)
+VALUES (:id, :url, :kind, :status, :mime, :page_url, :title, :size_bytes,
+        :source, :headers, :cookies, :segments, :output_path, :error,
+        :extra, :created_at, :updated_at)
+"""
+_UPDATE_TASK = """
+UPDATE tasks SET
+    url = :url, kind = :kind, status = :status, mime = :mime,
+    page_url = :page_url, title = :title, size_bytes = :size_bytes,
+    source = :source, headers = :headers, cookies = :cookies,
+    segments = :segments, output_path = :output_path, error = :error,
+    extra = :extra, updated_at = :updated_at
+WHERE id = :id
+"""
+
+
+class _TrackedDict(dict):
+    """The task's ``extra`` payload plus its load-time snapshot.
+
+    ``MediaTask`` uses slots and cannot be weak-referenced, so the baseline for
+    a three-way merge lives on the dict itself. Only dict items are serialised;
+    the ``baseline`` attribute never reaches the database.
+    """
+
+    __slots__ = ("baseline",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Create a dict whose ``baseline`` starts out unset."""
+        super().__init__(*args, **kwargs)
+        self.baseline: dict[str, Any] | None = None
+
+
+def _task_state(task: MediaTask) -> dict[str, Any]:
+    """Return a detached snapshot of all persisted task columns."""
+    return {
+        "id": task.id,
+        "url": task.url,
+        "kind": task.kind.value,
+        "status": task.status.value,
+        "mime": task.mime,
+        "page_url": task.page_url,
+        "title": task.title,
+        "size_bytes": task.size_bytes,
+        "source": task.source,
+        "headers": copy.deepcopy(dict(task.headers)),
+        "cookies": copy.deepcopy(dict(task.cookies)),
+        "segments": [copy.deepcopy(segment.to_dict()) for segment in task.segments],
+        "output_path": task.output_path,
+        "error": task.error,
+        "extra": copy.deepcopy(dict(task.extra)),
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+    }
+
+
+def _state_to_row(state: dict[str, Any]) -> dict[str, Any]:
+    """Encode a task snapshot the way it is bound to SQL statements."""
+    row = dict(state)
     for key in _JSON_FIELDS:
         row[key] = json.dumps(row[key], ensure_ascii=False)
     return row
 
 
-def _from_row(row: sqlite3.Row) -> MediaTask:
+def _decode_row(row: sqlite3.Row) -> dict[str, Any]:
+    """Return raw task columns with their JSON fields decoded."""
     data = dict(row)
     for key in _JSON_FIELDS:
         raw = data.get(key)
+        default: Any = [] if key == "segments" else {}
         try:
-            data[key] = json.loads(raw) if raw else ({} if key != "segments" else [])
+            data[key] = json.loads(raw) if raw else default
         except json.JSONDecodeError:
-            data[key] = {} if key != "segments" else []
-    return MediaTask.from_row(data)
+            data[key] = default
+    return data
+
+
+def _remember_snapshot(task: MediaTask, state: dict[str, Any] | None = None) -> MediaTask:
+    """Attach the task's current (or just-persisted) snapshot to its extra dict."""
+    extra = task.extra
+    if not isinstance(extra, _TrackedDict):
+        extra = _TrackedDict(extra or {})
+        task.extra = extra
+    extra.baseline = _task_state(task) if state is None else state
+    return task
+
+
+def _baseline_of(task: MediaTask) -> dict[str, Any] | None:
+    """Return the snapshot ``task`` was loaded from, if it came from a store."""
+    extra = task.extra
+    return extra.baseline if isinstance(extra, _TrackedDict) else None
+
+
+def _implicit_baseline(local: dict[str, Any]) -> dict[str, Any]:
+    """Defaults for snapshots assembled outside the store.
+
+    Empty/default values are then treated as "no opinion" and leave the stored
+    value alone, while populated discovery fields still replace old ones.
+    """
+    return {
+        "url": local["url"],
+        "kind": local["kind"],
+        "status": local["status"],
+        "mime": "",
+        "page_url": "",
+        "title": "",
+        "size_bytes": None,
+        "source": "cdp",
+        "headers": {},
+        "cookies": {},
+        "segments": [],
+        "output_path": "",
+        "error": "",
+        "extra": {},
+    }
+
+
+def _merge_mapping(base: dict[str, Any], local: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    """Three-way merge mappings (and nested mappings) one key at a time.
+
+    * unchanged locally -> keep the stored value (including a remote deletion)
+    * unchanged remotely -> apply the local value (including a local deletion)
+    * both changed -> the local value wins, except that a local deletion never
+      discards a concurrent remote change of that key.
+    """
+    merged: dict[str, Any] = {}
+    for key in base.keys() | local.keys() | remote.keys():
+        old = base.get(key, _MISSING)
+        mine = local.get(key, _MISSING)
+        theirs = remote.get(key, _MISSING)
+        if mine == old:
+            value = theirs
+        elif theirs == old:
+            value = mine
+        elif isinstance(old, dict) and isinstance(mine, dict) and isinstance(theirs, dict):
+            value = _merge_mapping(old, mine, theirs)
+        elif mine is _MISSING and theirs is not _MISSING:
+            value = theirs
+        else:
+            value = mine
+        if value is not _MISSING:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _three_way(base: Any, local: Any, remote: Any) -> Any:
+    """Three-way merge a scalar or atomic value (lists, segments)."""
+    if local == base:
+        return remote
+    if remote == base:
+        return local
+    return local
+
+
+def _merge_common(local: dict[str, Any], base: dict[str, Any], remote: dict[str, Any]) -> dict[str, Any]:
+    """Merge the columns that are shared discovery/progress information."""
+    merged = dict(remote)
+    merged["updated_at"] = local["updated_at"]
+    for key in _SCALAR_FIELDS:
+        merged[key] = _three_way(base[key], local[key], remote[key])
+    for key in _MAPPING_FIELDS:
+        merged[key] = _merge_mapping(base[key], local[key], remote[key])
+    return merged
+
+
+def _merge_for_upsert(
+    local: dict[str, Any], remote: dict[str, Any], baseline: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Merge a discovery/probe snapshot into the current row."""
+    base = baseline if baseline is not None else _implicit_baseline(local)
+    merged = _merge_common(local, base, remote)
+
+    desired = local["status"]
+    current = remote["status"]
+    changed = baseline is None or desired != base["status"]
+    if not changed or desired in _ACTIVE_STATUSES:
+        # Discovery snapshots never start a download and may hold a stale
+        # downloading/merging status; the lifecycle owner is the pipeline.
+        merged["status"] = current
+    elif desired in _DISCOVERY_STATUSES:
+        # discovered <-> ready are discovery-owned, but ready is never
+        # downgraded and a terminal row is never reopened by discovery.
+        allowed = current in _DISCOVERY_STATUSES and not (
+            current == TaskStatus.READY.value and desired == TaskStatus.DISCOVERED.value
+        )
+        merged["status"] = desired if allowed else current
+    else:
+        # Terminal states in a presented snapshot win only while the stored
+        # task is still undiscovered/ready (the old CASE guard).
+        merged["status"] = desired if current in _DISCOVERY_STATUSES else current
+
+    for key in ("output_path", "error"):
+        # An empty value means "I know nothing about this field", as before;
+        # a changed non-empty value is a real discovery update.
+        merged[key] = local[key] if local[key] and local[key] != base[key] else remote[key]
+    if current == TaskStatus.COMPLETED.value:
+        # A finished row's measured output belongs to the pipeline: discovery
+        # may refresh title/segments/extra but must not rewrite these fields.
+        merged["status"] = current
+        merged["output_path"] = remote["output_path"]
+        merged["error"] = remote["error"]
+        merged["size_bytes"] = remote["size_bytes"]
+    return merged
+
+
+def _merge_for_save(
+    local: dict[str, Any], remote: dict[str, Any], baseline: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Merge a pipeline-owned snapshot, keeping concurrent additions."""
+    base = baseline if baseline is not None else _implicit_baseline(local)
+    merged = _merge_common(local, base, remote)
+    # The pipeline owns the lifecycle: resume/force runs can leave and return
+    # to the same status, and completion must win over a concurrent discovery
+    # write. A stale snapshot that did not change a field still leaves it be.
+    merged["status"] = local["status"]
+    if local["status"] == TaskStatus.COMPLETED.value:
+        # Measured from the delivered output; authoritative for this snapshot.
+        merged["output_path"] = local["output_path"]
+        merged["error"] = local["error"]
+        merged["size_bytes"] = local["size_bytes"]
+    else:
+        for key in ("output_path", "error", "size_bytes"):
+            merged[key] = _three_way(base[key], local[key], remote[key])
+    return merged
+
+
+def _write_state(conn: sqlite3.Connection, state: dict[str, Any]) -> None:
+    """Update every mutable task column from a merged snapshot."""
+    conn.execute(_UPDATE_TASK, _state_to_row(state))
+
+
+def _from_row(row: sqlite3.Row) -> MediaTask:
+    return _remember_snapshot(MediaTask.from_row(_decode_row(row)))
 
 
 class Store:
@@ -85,11 +314,16 @@ class Store:
             conn.executescript(_SCHEMA)
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """Yield a short-lived connection; ``immediate`` reserves the write lock first."""
         conn = sqlite3.connect(self.path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         try:
+            if immediate:
+                # Take SQLite's write lock before the snapshot read below, so
+                # no other connection can change the row between merge and write.
+                conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
         except Exception:
@@ -99,58 +333,44 @@ class Store:
             conn.close()
 
     def upsert_task(self, task: MediaTask) -> None:
-        """Insert or refresh discovery metadata without losing download progress."""
+        """Insert a task or merge this snapshot's discovery changes into its row.
+
+        Fields and JSON keys the snapshot did not change since it was loaded are
+        left to the stored row, so concurrent probe/download progress survives.
+        Lifecycle states owned by the pipeline (downloading, merging, terminal
+        states) are never reopened by a discovery upsert.
+        """
         task.touch()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO tasks (id, url, kind, status, mime, page_url, title, size_bytes,
-                                   source, headers, cookies, segments, output_path, error,
-                                   extra, created_at, updated_at)
-                VALUES (:id, :url, :kind, :status, :mime, :page_url, :title, :size_bytes,
-                        :source, :headers, :cookies, :segments, :output_path, :error,
-                        :extra, :created_at, :updated_at)
-                ON CONFLICT(id) DO UPDATE SET
-                    url         = excluded.url,
-                    kind        = excluded.kind,
-                    mime        = excluded.mime,
-                    page_url    = excluded.page_url,
-                    title       = excluded.title,
-                    size_bytes  = excluded.size_bytes,
-                    source      = excluded.source,
-                    headers     = excluded.headers,
-                    cookies     = excluded.cookies,
-                    segments    = excluded.segments,
-                    extra       = excluded.extra,
-                    updated_at  = excluded.updated_at,
-                    status      = CASE
-                                    WHEN tasks.status IN ('discovered', 'ready')
-                                    THEN excluded.status ELSE tasks.status
-                                  END,
-                    output_path = CASE WHEN excluded.output_path != ''
-                                       THEN excluded.output_path ELSE tasks.output_path END,
-                    error       = CASE WHEN excluded.error != ''
-                                       THEN excluded.error ELSE tasks.error END
-                """,
-                _to_row(task),
-            )
+        local = _task_state(task)
+        baseline = _baseline_of(task)
+        with self._connect(immediate=True) as conn:
+            existing = conn.execute("SELECT * FROM tasks WHERE id = ?", (task.id,)).fetchone()
+            if existing is None:
+                conn.execute(_INSERT_TASK, _state_to_row(local))
+            else:
+                merged = _merge_for_upsert(local, _decode_row(existing), baseline)
+                _write_state(conn, merged)
+        # Remember what this object last wrote, not the merged row: keys another
+        # writer owns must stay "not present in my snapshot" on the next save.
+        _remember_snapshot(task, local)
 
     def save_task(self, task: MediaTask) -> None:
-        """Persist the full task state (used by the download pipeline)."""
+        """Merge a pipeline-owned snapshot into an existing row.
+
+        Lifecycle fields (notably a completed status, output path, error and
+        size) are authoritative, while discovery columns and JSON mappings only
+        apply what this snapshot changed since it was loaded. A missing row is
+        left missing, preserving the old ``UPDATE``-only behaviour.
+        """
         task.touch()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE tasks SET
-                    url = :url, kind = :kind, status = :status, mime = :mime,
-                    page_url = :page_url, title = :title, size_bytes = :size_bytes,
-                    source = :source, headers = :headers, cookies = :cookies,
-                    segments = :segments, output_path = :output_path, error = :error,
-                    extra = :extra, updated_at = :updated_at
-                WHERE id = :id
-                """,
-                _to_row(task),
-            )
+        local = _task_state(task)
+        baseline = _baseline_of(task)
+        with self._connect(immediate=True) as conn:
+            existing = conn.execute("SELECT * FROM tasks WHERE id = ?", (task.id,)).fetchone()
+            if existing is not None:
+                merged = _merge_for_save(local, _decode_row(existing), baseline)
+                _write_state(conn, merged)
+        _remember_snapshot(task, local)
 
     def update_status(
         self,
