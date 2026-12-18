@@ -1,5 +1,6 @@
 """Panel API tests (no real server, no browser)."""
 
+import re
 import time
 from pathlib import Path
 
@@ -71,7 +72,35 @@ def test_index_embeds_token(client: TestClient) -> None:
     response = client.get("/")
     assert response.status_code == 200
     assert TOKEN in response.text
-    assert "clearIgnored" in response.text
+    assert "__VCATCHER_TOKEN__" not in response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert '<div id="root"></div>' in response.text
+
+    paths = re.findall(r'(?:src|href)="(/assets/[^"]+)"', response.text)
+    assert paths
+    for path in paths:
+        asset = client.get(path)
+        assert asset.status_code == 200
+        assert asset.content
+        assert asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+def test_built_assets_are_local_only(client: TestClient) -> None:
+    html = client.get("/").text
+    asset_path = re.search(r'src="(/assets/[^"]+\.js)"', html)
+    assert asset_path
+    assert client.get(asset_path.group(1), headers={"Host": "evil.example:8765"}).status_code == 403
+
+
+def test_built_assets_cannot_escape_the_bundle(client: TestClient) -> None:
+    for path in (
+        "/assets/%2e%2e/app.py",
+        "/assets/..%2fapp.py",
+        "/assets/%2e%2e%2f%2e%2e%2fapp.py",
+        "/assets/C:%5cWindows%5cwin.ini",
+        "/assets/not-there.js",
+    ):
+        assert client.get(path).status_code == 404
 
 
 def test_foreign_host_header_is_rejected_for_reads_and_writes(client: TestClient, store) -> None:

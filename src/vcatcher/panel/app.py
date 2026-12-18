@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from ..capture.session import CaptureOptions, CaptureSession
@@ -44,7 +44,10 @@ _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 _LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
 # Not a credential: the real token is generated per run and injected into the page.
 _TOKEN_PLACEHOLDER = "__VCATCHER_TOKEN__"  # noqa: S105
-_INDEX = Path(__file__).with_name("index.html")
+_WEB_DIR = Path(__file__).with_name("web")
+_INDEX = _WEB_DIR / "index.html"
+_ASSETS = _WEB_DIR / "assets"
+_FRONTEND_MISSING = "前端资源尚未构建：请在 frontend/ 目录运行 npm install 和 npm run build"
 
 
 @dataclass
@@ -255,10 +258,26 @@ def create_app(
 def _register_index_route(app: FastAPI) -> None:
     @app.get("/", response_class=HTMLResponse, dependencies=_LOCAL_DEPS)
     def index(request: Request) -> HTMLResponse:
+        if not _INDEX.is_file():
+            raise HTTPException(status_code=503, detail=_FRONTEND_MISSING)
         html = _INDEX.read_text(encoding="utf-8").replace(_TOKEN_PLACEHOLDER, request.app.state.token)
+        if _TOKEN_PLACEHOLDER in html:
+            raise HTTPException(status_code=503, detail="前端构建产物缺少令牌占位符，请重新构建")
         # The page is a build artifact of this process: never let a stale copy
         # from the browser cache keep an old refresh interval alive.
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/assets/{asset_path:path}", response_class=FileResponse, dependencies=_LOCAL_DEPS)
+    def asset(asset_path: str) -> FileResponse:
+        """Serve hashed Vite assets without allowing reads outside the bundle."""
+        root = _ASSETS.resolve()
+        target = (root / asset_path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="静态资源不存在")
+        return FileResponse(
+            target,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
 
 
 def _register_task_routes(app: FastAPI, settings: Settings, store: Store) -> None:
