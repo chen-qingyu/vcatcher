@@ -21,9 +21,10 @@ from .config import (
     ConfigError,
     Settings,
     load_settings,
+    redact_url_credentials,
     save_settings,
-    set_value,
     setting_leaves,
+    update_setting,
 )
 from .logging_setup import setup_logging
 from .models import MediaKind, MediaTask, TaskStatus, human_duration, human_size, local_time
@@ -346,7 +347,9 @@ def _disable_download_proxy(settings: Settings) -> None:
 
     if resolve_upstream(settings.capture.proxy, allow_detect=False):
         return
-    console.print(f"[yellow]上游代理 {settings.download_proxy} 不可用，本次改为直连下载。[/yellow]")
+    console.print(
+        f"[yellow]上游代理 {redact_url_credentials(settings.download_proxy)} 不可用，本次改为直连下载。[/yellow]"
+    )
     settings.capture.proxy.enabled = False
 
 
@@ -746,13 +749,16 @@ def config_set(
     """修改并保存一个配置项。"""
     app_ctx = _app_ctx(ctx)
     try:
-        applied = set_value(app_ctx.settings, key, value)
+        applied = update_setting(app_ctx.settings, key, value)
     except KeyError:
         raise _fail(f"未知配置项 {key!r}（用 `vcatcher config` 查看可用的点分路径）") from None
     except ValueError as exc:
         raise _fail(str(exc)) from None
-    path = save_settings(app_ctx.settings)
-    console.print(f"[green]已更新[/green] {key} = {applied!r}  →  {path}")
+    except OSError as exc:
+        raise _fail(f"保存配置失败：{exc}") from None
+    path = app_ctx.settings.config_path or (app_ctx.settings.home / "config.toml")
+    shown = redact_url_credentials(applied) if isinstance(applied, str) else applied
+    console.print(f"[green]已更新[/green] {key} = {shown!r}  →  {path}")
 
 
 @config_app.command("path")
@@ -808,7 +814,8 @@ def _print_config(settings: Settings) -> None:
         table.add_column("值", overflow="fold")
         table.add_column("说明", overflow="fold", style="dim")
         for path, value in setting_leaves(getattr(settings, section), prefix=f"{section}."):
-            table.add_row(path.removeprefix(f"{section}."), repr(value), SETTING_HELP.get(path, ""))
+            shown = redact_url_credentials(value) if isinstance(value, str) else value
+            table.add_row(path.removeprefix(f"{section}."), repr(shown), SETTING_HELP.get(path, ""))
         console.print(table)
 
 

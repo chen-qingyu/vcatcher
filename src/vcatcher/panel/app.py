@@ -22,13 +22,14 @@ from pydantic import BaseModel
 from ..capture.session import CaptureOptions, CaptureSession
 from ..config import (
     PANEL_HOST,
+    SENSITIVE_URL_SETTINGS,
     SETTING_HELP,
     ConfigError,
     Settings,
+    redact_url_credentials,
     reload_settings,
-    save_settings,
-    set_value,
     setting_leaves,
+    update_setting,
 )
 from ..desktop import open_path, reveal_path
 from ..models import MediaTask, TaskStatus
@@ -192,10 +193,14 @@ def _config_payload(settings: Settings) -> dict[str, Any]:
         type_name = _value_type(value)
         if type_name == "path":
             continue  # exposed through "paths" instead
+        shown: Any = value
+        if path in SENSITIVE_URL_SETTINGS and isinstance(value, str):
+            shown = redact_url_credentials(value)
         values[path] = {
-            "value": value,
+            "value": shown,
             "type": type_name,
             "help": SETTING_HELP.get(path, ""),
+            "has_credentials": path in SENSITIVE_URL_SETTINGS and shown != value,
         }
     return {
         "config_path": str(settings.config_path or (settings.home / "config.toml")),
@@ -535,13 +540,18 @@ def _register_config_routes(app: FastAPI, settings: Settings) -> None:
     @app.post("/api/config", dependencies=_TOKEN_DEPS)
     def config_set(payload: ConfigUpdate) -> JSONResponse:
         try:
-            value = set_value(settings, payload.path, payload.value)
+            value = update_setting(settings, payload.path, payload.value)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"未知配置项：{payload.path}") from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        saved = save_settings(settings)
-        return JSONResponse({"path": payload.path, "value": value, "saved": str(saved)})
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"保存配置失败：{exc}") from None
+        shown: Any = value
+        if payload.path in SENSITIVE_URL_SETTINGS and isinstance(value, str):
+            shown = redact_url_credentials(value)
+        saved = settings.config_path or (settings.home / "config.toml")
+        return JSONResponse({"path": payload.path, "value": shown, "saved": str(saved)})
 
 
 def _register_doctor_route(app: FastAPI, settings: Settings, store: Store) -> None:

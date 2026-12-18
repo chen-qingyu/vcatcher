@@ -12,13 +12,14 @@ Resolution order for the config file:
 import contextlib
 import copy
 import os
+import re
 import sys
 import tempfile
 import threading
 import tomllib
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import tomli_w
@@ -96,6 +97,51 @@ class ConfigError(ValueError):
 
 
 _CONFIG_LOCK = threading.RLock()
+
+#: URL settings that may embed proxy credentials and must never be echoed raw.
+SENSITIVE_URL_SETTINGS = frozenset({"capture.proxy.upstream", "download.proxy"})
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
+
+
+def redact_url_credentials(value: str) -> str:
+    """Mask userinfo in every URL contained in ``value`` (log/API safe)."""
+    return _URL_USERINFO_RE.sub(r"\1***@", value)
+
+
+if os.name == "nt":  # pragma: no cover - platform specific
+    import msvcrt
+
+    def _lock_config_handle(handle: IO[bytes]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+
+    def _unlock_config_handle(handle: IO[bytes]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+else:  # pragma: no cover - platform specific
+    import fcntl
+
+    def _lock_config_handle(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+    def _unlock_config_handle(handle: IO[bytes]) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _config_file_lock(target: Path) -> Iterator[None]:
+    """Blocking cross-process lock around a config read-modify-write."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(f".{target.name}.lock")
+    handle = lock_path.open("a+b")
+    try:
+        _lock_config_handle(handle)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            _unlock_config_handle(handle)
+        handle.close()
 
 
 @dataclass
@@ -250,13 +296,34 @@ class Settings:
         """Httpx proxy: downloads skip mitmproxy (TLS re-signing) and use the upstream."""
         if self.download.proxy:
             return self.download.proxy
-        return self.capture.proxy.upstream if self.capture.proxy.enabled else ""
+        if not self.capture.proxy.enabled:
+            return ""
+        active = runtime_upstream(self)
+        return self.capture.proxy.upstream if active is None else active
 
     def ensure_dirs(self) -> None:
         """Create every directory the runtime needs, if missing."""
         for path in (self.home, self.log_dir, self.profile_dir, self.work_dir):
             path.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def set_runtime_upstream(settings: Settings, upstream: str, owner: object) -> None:
+    """Record the upstream actually used by a live capture without touching config."""
+    settings.__dict__["_runtime_upstream"] = (owner, upstream)
+
+
+def clear_runtime_upstream(settings: Settings, owner: object) -> None:
+    """Clear the runtime upstream only if this owner still holds it."""
+    current = settings.__dict__.get("_runtime_upstream")
+    if current is not None and current[0] is owner:
+        settings.__dict__.pop("_runtime_upstream", None)
+
+
+def runtime_upstream(settings: Settings) -> str | None:
+    """Return the effective capture upstream, or None when no capture owns it."""
+    current = settings.__dict__.get("_runtime_upstream")
+    return None if current is None else current[1]
 
 
 def _expand(raw: str) -> Path:
@@ -300,29 +367,77 @@ def load_settings(path: Path | str | None = None) -> Settings:
     return settings
 
 
+_MASKED_USERINFO_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\*+@")
+
+
+def _settings_target(settings: Settings, path: Path | str | None = None) -> Path:
+    raw = path or settings.config_path or settings.home / "config.toml"
+    return Path(raw).expanduser().resolve()
+
+
+def _write_settings_atomic(settings: Settings, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Never truncate the only good config in place: a crash or disk error
+    # mid-write must leave the previous file intact.
+    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            tomli_w.dump(_to_dict(settings), fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        Path(temporary).replace(target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            Path(temporary).unlink()
+        raise
+
+
+def _copy_live_values(settings: Settings, fresh: Settings) -> None:
+    for attribute in fields(settings):
+        if attribute.name in {"home", "config_path"}:
+            continue
+        setattr(settings, attribute.name, copy.deepcopy(getattr(fresh, attribute.name)))
+
+
+def _set_live_leaf(settings: Settings, dotted: str, value: Any) -> None:
+    """Apply one already-validated value to the live Settings object."""
+    parts = dotted.split(".")
+    parent: Any = settings
+    for part in parts[:-1]:
+        parent = getattr(parent, part)
+    setattr(parent, parts[-1], copy.deepcopy(value))
+
+
 def save_settings(settings: Settings, path: Path | str | None = None) -> Path:
     """Write settings back to TOML (creating parent dirs as needed)."""
-    target = (
-        Path(path).expanduser().resolve()
-        if path
-        else (settings.config_path or _default_home() / "config.toml")
-    )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with _CONFIG_LOCK:
-        # Never truncate the only good config in place: a crash or disk error
-        # mid-write must leave the previous file intact.
-        fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                tomli_w.dump(_to_dict(settings), fh)
-                fh.flush()
-                os.fsync(fh.fileno())
-            Path(temporary).replace(target)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                Path(temporary).unlink()
-            raise
+    target = _settings_target(settings, path)
+    with _CONFIG_LOCK, _config_file_lock(target):
+        _write_settings_atomic(settings, target)
     return target
+
+
+def update_setting(settings: Settings, dotted: str, raw: str) -> Any:
+    """Atomically persist one setting and apply the result to the live object.
+
+    The config file is re-read under a cross-process lock and only this key is
+    changed, so a panel's stale in-memory copy cannot overwrite edits made by
+    the CLI. The live object is updated only after the atomic file write has
+    succeeded, therefore an OSError leaves memory and disk on the old values.
+    Re-posting the masked credentials returned by the API is a safe no-op.
+    """
+    target = _settings_target(settings)
+    with _CONFIG_LOCK, _config_file_lock(target):
+        fresh = load_settings(target)
+        if dotted in SENSITIVE_URL_SETTINGS and isinstance(raw, str):
+            current = dict(setting_leaves(fresh)).get(dotted)
+            if isinstance(current, str) and raw == redact_url_credentials(current):
+                return current
+            if _MASKED_USERINFO_RE.search(raw):
+                raise ValueError(f"{dotted} 不能把脱敏掩码保存为真实代理地址，请输入完整的新地址")
+        applied = set_value(fresh, dotted, raw)
+        _write_settings_atomic(fresh, target)
+        _set_live_leaf(settings, dotted, applied)
+        return applied
 
 
 def reload_settings(settings: Settings) -> Settings:
@@ -331,12 +446,10 @@ def reload_settings(settings: Settings) -> Settings:
     The store, the panel and every running job hold this same object, so the
     values are copied in place instead of replacing it.
     """
-    with _CONFIG_LOCK:
-        fresh = load_settings(settings.config_path)
-        for attribute in fields(settings):
-            if attribute.name in {"home", "config_path"}:
-                continue
-            setattr(settings, attribute.name, copy.deepcopy(getattr(fresh, attribute.name)))
+    target = _settings_target(settings)
+    with _CONFIG_LOCK, _config_file_lock(target):
+        fresh = load_settings(target)
+        _copy_live_values(settings, fresh)
     return settings
 
 

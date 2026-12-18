@@ -116,11 +116,14 @@ def run_checks(settings: Settings, store: Store) -> list[Check]:
 
     upstream = settings.capture.proxy.upstream
     reachable = upstream_reachable(upstream)
+    from .config import redact_url_credentials
+
+    shown_upstream = redact_url_credentials(upstream)
     if reachable:
-        detail = f"{upstream} 可连接"
+        detail = f"{shown_upstream} 可连接"
     else:
         candidates = [f"http://127.0.0.1:{port}" for port in detect_upstreams()]
-        detail = f"{upstream} 不可连接"
+        detail = f"{shown_upstream} 不可连接"
         if candidates:
             detail += (
                 f"；检测到本地代理：{', '.join(candidates)}"

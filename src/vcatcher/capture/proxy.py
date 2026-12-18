@@ -21,7 +21,15 @@ from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlsplit
 
-from ..config import PANEL_HOST, PROXY_PORTS, ProxySettings, Settings, upstream_mode
+from ..config import (
+    PANEL_HOST,
+    PROXY_PORTS,
+    ProxySettings,
+    Settings,
+    redact_url_credentials,
+    runtime_upstream,
+    upstream_mode,
+)
 from ..media.classify import classify_url
 from .cdp import MediaObservation, clean_headers
 
@@ -157,7 +165,7 @@ def resolve_upstream(config: ProxySettings, *, allow_detect: bool = True) -> str
     for port in detect_upstreams(candidates):
         candidate = f"http://127.0.0.1:{port}"
         if upstream_reachable(candidate, timeout=_PROBE_TIMEOUT):
-            logger.warning("上游 %s 不可用，自动改用 %s", config.upstream, candidate)
+            logger.warning("上游 %s 不可用，自动改用 %s", redact_url_credentials(config.upstream), candidate)
             return candidate
     logger.warning("未检测到本地代理，%s 将以直连模式运行", "mitmproxy")
     return ""
@@ -176,7 +184,12 @@ def resolve_download_proxy(settings: Settings) -> str:
     """
     if settings.download.proxy:
         return settings.download.proxy
-    upstream = settings.capture.proxy.upstream if settings.capture.proxy.enabled else ""
+    if not settings.capture.proxy.enabled:
+        return ""
+    active = runtime_upstream(settings)
+    if active is not None:
+        return active
+    upstream = settings.capture.proxy.upstream
     return upstream if upstream and upstream_reachable(upstream) else ""
 
 
@@ -235,7 +248,10 @@ class MitmProxy:
             addon_path=self.addon_path,
             confdir=self.work_dir / "conf",
         )
-        logger.info("starting mitmproxy: %s", " ".join(command[1:]))
+        logger.info(
+            "starting mitmproxy: %s",
+            " ".join(redact_url_credentials(argument) for argument in command[1:]),
+        )
 
         env = dict(os.environ, VCATCHER_PROXY_EVENTS=str(self.events_path))
         self._log_handle = self.log_path.open("ab")
@@ -257,7 +273,7 @@ class MitmProxy:
         logger.info(
             "mitmproxy listening on %s (upstream mode %s)",
             self.proxy_url,
-            upstream_mode(self.upstream),
+            redact_url_credentials(upstream_mode(self.upstream)),
         )
         return self.events_path
 

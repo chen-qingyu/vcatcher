@@ -14,7 +14,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..config import VIEWPORT, Settings
+from ..config import (
+    VIEWPORT,
+    Settings,
+    clear_runtime_upstream,
+    redact_url_credentials,
+    set_runtime_upstream,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -258,31 +264,33 @@ class CaptureSession:
         settings = self.settings
         options = self.options
         startup = time.monotonic()
-        self._emit("info", "正在启动代理抓包…")
-        proxy_session, proxy_tail = self._start_proxy()
-        proxy_cost = time.monotonic() - startup
-        if proxy_session is not None:
-            # Downloads must follow the upstream that actually answered.
-            settings.capture.proxy.upstream = proxy_session.upstream
-
-        self._emit("info", "正在启动浏览器…")
-        browser = self._browser_options(proxy_session)
-        browser_cost = time.monotonic()
-        listen = options.seconds if options.seconds is not None else settings.capture.listen_seconds
-
+        proxy_session: Any = None
+        proxy_tail: Any = None
         auto: AutoDownloader | None = None
-
-        def on_new(task: MediaTask) -> None:
-            self._report_new(task, ctx.reported, auto)
-
-        def on_update(task: MediaTask) -> None:
-            self._report_update(task, ctx.reported, auto)
-
-        detector = MediaDetector(self.store, settings, on_new=on_new, on_update=on_update)
-        if self._auto_enabled():
-            auto = self._create_auto_downloader()
-
         try:
+            self._emit("info", "正在启动代理抓包…")
+            proxy_session, proxy_tail = self._start_proxy()
+            proxy_cost = time.monotonic() - startup
+            if proxy_session is not None:
+                # Downloads follow the upstream that actually answered, but the
+                # user's configured value is never overwritten (it is persisted).
+                set_runtime_upstream(settings, proxy_session.upstream, self)
+
+            self._emit("info", "正在启动浏览器…")
+            browser = self._browser_options(proxy_session)
+            browser_cost = time.monotonic()
+            listen = options.seconds if options.seconds is not None else settings.capture.listen_seconds
+
+            def on_new(task: MediaTask) -> None:
+                self._report_new(task, ctx.reported, auto)
+
+            def on_update(task: MediaTask) -> None:
+                self._report_update(task, ctx.reported, auto)
+
+            detector = MediaDetector(self.store, settings, on_new=on_new, on_update=on_update)
+            if self._auto_enabled():
+                auto = self._create_auto_downloader()
+
             with open_browser(browser) as (context, page):
                 self._startup_cost = (proxy_cost, time.monotonic() - browser_cost)
                 ctx = _CaptureLoop(
@@ -303,7 +311,10 @@ class CaptureSession:
             self.state = "failed"
             self._emit("error", f"浏览器无法启动：{exc}")
         finally:
-            self._shutdown(proxy_session, auto)
+            try:
+                self._shutdown(proxy_session, auto)
+            finally:
+                clear_runtime_upstream(settings, self)
 
     def _pump(self, ctx: _CaptureLoop) -> None:
         """Attach sniffers to the page, then poll until the loop stops."""
@@ -543,6 +554,10 @@ class CaptureSession:
             )
             proxy_session = None
             proxy_tail = None
+        except BaseException:
+            if proxy_session is not None:
+                proxy_session.stop()
+            raise
         return proxy_session, proxy_tail
 
     def _browser_options(self, proxy_session: Any) -> Any:
@@ -671,7 +686,7 @@ class CaptureSession:
         from ..download.auto import DEFAULT_SETTLE_SECONDS
 
         if proxy_session is not None:
-            chain = proxy_session.upstream or "直连（未检测到 Clash）"
+            chain = redact_url_credentials(proxy_session.upstream) or "直连（未检测到 Clash）"
             self._emit(
                 "info",
                 f"代理链已启用：浏览器 → {proxy_session.proxy_url} → {chain}",
