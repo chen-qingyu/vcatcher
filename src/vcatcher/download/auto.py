@@ -12,6 +12,7 @@ left for the user to pick manually.
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -34,9 +35,8 @@ DEFAULT_MIN_SIZE_MB = 3.0
 # The panel polls task state once per second, so forward progress at the same
 # rate; anything slower makes the bar look stuck on big segments.
 PROGRESS_INTERVAL = 1.0
-# Reasons the user benefits from seeing; blob/MSE placeholders are already
-# announced by the capture console and would only add noise.
-_NOTABLE = ("DRM", "直播")
+#: Bound the set used to announce rejected tasks once; it is diagnostic only.
+_ANNOUNCED_LIMIT = 4096
 #: ``resolution`` is ``[width, height]``; only a full pair carries a height.
 _RESOLUTION_DIMS = 2
 
@@ -88,6 +88,7 @@ class AutoDownloader:
         self._deadlines: dict[str, float] = {}
         self._started: set[str] = set()
         self._announced: set[str] = set()
+        self._announced_order: deque[str] = deque()
         self._threads: list[threading.Thread] = []
         self._pipelines: list[TaskPipeline] = []
 
@@ -107,6 +108,9 @@ class AutoDownloader:
             if reason:
                 if notable and task.id not in self._announced:
                     self._announced.add(task.id)
+                    self._announced_order.append(task.id)
+                    while len(self._announced_order) > _ANNOUNCED_LIMIT:
+                        self._announced.discard(self._announced_order.popleft())
                     event = AutoEvent("skipped", task, reason)
             elif key not in self._started:
                 self._candidates.setdefault(key, {})[task.id] = task
@@ -129,6 +133,7 @@ class AutoDownloader:
     def finish(self, timeout: float | None = None) -> int:
         """Start anything still pending and wait; returns threads left running."""
         with self._lock:
+            self._prune_finished_locked()
             pending = [key for key in self._deadlines if key not in self._started]
         for key in pending:
             self._start(key)
@@ -143,15 +148,27 @@ class AutoDownloader:
                     thread.join(0.2)
         except KeyboardInterrupt:
             logger.info("auto download wait interrupted; partial segments stay resumable")
+        finally:
+            with self._lock:
+                self._prune_finished_locked()
         return sum(1 for thread in threads if thread.is_alive())
 
     @property
     def active(self) -> bool:
         """Return whether any auto download thread is still running."""
-        return any(thread.is_alive() for thread in self._threads)
+        with self._lock:
+            self._prune_finished_locked()
+            return bool(self._threads)
+
+    def _prune_finished_locked(self) -> None:
+        """Drop references to threads that already exited (caller holds the lock)."""
+        # ``ident is None`` means start() has not run yet; _start holds the lock
+        # only while appending, so that state must be kept as pending work.
+        self._threads = [thread for thread in self._threads if thread.ident is None or thread.is_alive()]
 
     def _start(self, key: str) -> None:
         with self._lock:
+            self._prune_finished_locked()
             if key in self._started:
                 return
             candidates = list(self._candidates.pop(key, {}).values())
@@ -165,7 +182,17 @@ class AutoDownloader:
             )
             self._threads.append(thread)
         self._emit(AutoEvent("started", best))
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - thread exhaustion must not kill capture
+            with self._lock:
+                self._started.discard(key)
+                if thread in self._threads:
+                    self._threads.remove(thread)
+                self._candidates.setdefault(key, {})[best.id] = best
+                self._deadlines[key] = time.monotonic() + self.settle
+            logger.warning("cannot start auto download for %s: %s", best.id, exc)
+            self._emit(AutoEvent("failed", best, f"无法启动自动下载线程：{exc}"))
 
     def _run(self, task: MediaTask) -> None:
         last_progress = 0.0
@@ -250,9 +277,12 @@ class AutoDownloader:
 
     @staticmethod
     def _reject_availability(task: MediaTask) -> tuple[str, bool]:
-        """Reject media that needs a manual decision: DRM, live, unparsed HLS."""
-        if task.extra.get("drm"):
-            return "检测到 DRM，请手动确认是否下载", True
+        """Reject live/unparsed playlists that cannot be downloaded as fixed files.
+
+        DRM is deliberately *not* checked here. The product policy is to try
+        downloading whenever technically possible; the real key/decrypt path
+        reports what is unavailable instead of a pre-emptive DRM veto.
+        """
         if task.extra.get("live") or _is_live_hls(task):
             return "直播流没有固定分片列表，请手动决定", True
         if task.is_playlist and not task.segments:

@@ -1,6 +1,7 @@
 """End-to-end pipeline tests: download → merge → verify, against a local server."""
 
 import shutil
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -437,32 +438,113 @@ def test_auto_progress_keeps_segments_on_byte_ticks(store, settings, monkeypatch
     assert progress[1].bytes_done == 2000
 
 
-def test_auto_download_skips_drm_and_live(store, settings) -> None:
+def test_auto_download_attempts_drm_but_skips_live(store, settings, monkeypatch) -> None:
+    runs: list[str] = []
+
+    class FakePipeline:
+        def __init__(self, _store, _settings, on_progress=None) -> None:
+            pass
+
+        def run(self, fresh):
+            runs.append(fresh.id)
+            return SimpleNamespace(task=fresh, output=None)
+
+    monkeypatch.setattr("vcatcher.download.auto.TaskPipeline", FakePipeline)
     events = []
     auto = AutoDownloader(store, settings, settle=0.0, on_event=events.append)
     drm = make_task(
         "https://site.example/movie.m3u8",
         MediaKind.HLS,
         page_url="https://site.example/watch/2",
-        segments=[Segment(idx=0, url="https://site.example/0.ts")],
+        segments=[Segment(idx=0, url="https://site.example/0.ts", duration=120.0)],
         extra={"drm": True},
     )
     live = make_task(
         "https://site.example/live.m3u8",
         MediaKind.HLS,
         page_url="https://site.example/watch/3",
-        segments=[Segment(idx=0, url="https://site.example/1.ts")],
+        segments=[Segment(idx=0, url="https://site.example/1.ts", duration=30.0)],
         extra={"hls": {"end_list": False}},
     )
     for task in (drm, live):
         store.upsert_task(task)
         auto.offer(task)
     auto.tick()
-    auto.finish()
+    assert auto.finish() == 0
 
-    assert [event.kind for event in events] == ["skipped", "skipped"]
-    assert "DRM" in events[0].message
-    assert "直播" in events[1].message
+    # DRM is metadata, not a veto: a pre-tagged DRM task is still attempted.
+    assert runs == [drm.id]
+    assert [event.kind for event in events] == ["skipped", "started", "finished"]
+    assert events[0].task.id == live.id and "直播" in events[0].message
+    assert events[-1].task.id == drm.id
+
+
+def test_auto_download_recovers_when_starting_thread_fails(store, settings, monkeypatch) -> None:
+    runs: list[str] = []
+
+    class FakePipeline:
+        def __init__(self, _store, _settings, on_progress=None) -> None:
+            pass
+
+        def run(self, fresh):
+            runs.append(fresh.id)
+            return SimpleNamespace(task=fresh, output=None)
+
+    monkeypatch.setattr("vcatcher.download.auto.TaskPipeline", FakePipeline)
+    real_start = threading.Thread.start
+    calls = 0
+
+    def flaky_start(self):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("cannot start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+    events = []
+    auto = AutoDownloader(store, settings, settle=0.0, on_event=events.append)
+    task = make_task(
+        "https://site.example/thread.mp4",
+        MediaKind.MP4,
+        page_url="https://site.example/watch/thread",
+        size_bytes=4 * 1024 * 1024,
+    )
+    store.upsert_task(task)
+    auto.offer(task)
+    auto.tick()
+
+    assert calls == 1
+    assert [event.kind for event in events] == ["started", "failed"]
+    assert "无法启动自动下载线程" in events[-1].message
+    assert task.page_url not in auto._started
+    assert not auto.active
+    assert runs == []
+
+    # The failed start rolled the per-page gate back, so finish() can retry it.
+    assert auto.finish() == 0
+    assert calls == 2
+    assert runs == [task.id]
+    assert [event.kind for event in events] == ["started", "failed", "started", "finished"]
+    assert not auto._threads  # the finished thread reference is pruned
+
+
+def test_auto_download_announcements_are_bounded(store, settings, monkeypatch) -> None:
+    monkeypatch.setattr("vcatcher.download.auto._ANNOUNCED_LIMIT", 2)
+    events = []
+    auto = AutoDownloader(store, settings, settle=0.0, on_event=events.append)
+    for index in range(4):
+        live = make_task(
+            f"https://site.example/live-{index}.m3u8",
+            MediaKind.HLS,
+            page_url=f"https://site.example/watch/live-{index}",
+            extra={"hls": {"end_list": False}},
+        )
+        auto.offer(live)
+
+    # Older IDs may be announced again after eviction; that is acceptable for diagnostics.
+    assert len(auto._announced) == 2
+    assert [event.kind for event in events] == ["skipped"] * 4
 
 
 def test_cleanup_removes_only_orphan_work_dirs(store, settings) -> None:

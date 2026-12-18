@@ -91,6 +91,7 @@ class _CaptureLoop:
     capturing: bool = False
     deadline: float | None = None
     timed_out: bool = True
+    reported: set[str] = field(default_factory=set)
 
 
 class CaptureSession:
@@ -269,14 +270,13 @@ class CaptureSession:
         browser_cost = time.monotonic()
         listen = options.seconds if options.seconds is not None else settings.capture.listen_seconds
 
-        reported: set[str] = set()
         auto: AutoDownloader | None = None
 
         def on_new(task: MediaTask) -> None:
-            self._report_new(task, reported, auto)
+            self._report_new(task, ctx.reported, auto)
 
         def on_update(task: MediaTask) -> None:
-            self._report_update(task, reported, auto)
+            self._report_update(task, ctx.reported, auto)
 
         detector = MediaDetector(self.store, settings, on_new=on_new, on_update=on_update)
         if self._auto_enabled():
@@ -294,6 +294,7 @@ class CaptureSession:
                     proxy_session=proxy_session,
                     proxy_tail=proxy_tail,
                     listen=listen,
+                    reported=set(),
                 )
                 self._ctx = ctx
                 self._pump(ctx)
@@ -403,7 +404,12 @@ class CaptureSession:
             watcher.next_probe_at = now + PROBE_INTERVAL_SECONDS
             snapshot = read_snapshot(target)
             if snapshot is not None:
-                ctx.detector.ingest_probe(snapshot, sniffer.current_page_url, sniffer.current_title)
+                touched = ctx.detector.ingest_probe(snapshot, sniffer.current_page_url, sniffer.current_title)
+                # Probe results (notably a duration measured after an earlier
+                # threshold rejection) must reach the same auto-download path
+                # as wire observations. DRM is only metadata, never a veto.
+                for task in touched:
+                    self._report_update(task, ctx.reported, ctx.auto)
 
     def _arm_if_needed(self, ctx: _CaptureLoop) -> None:
         """Start capture on request, attaching sniffers to every open page."""
@@ -676,18 +682,23 @@ class CaptureSession:
     def _shutdown(self, proxy_session: Any, auto: Any) -> None:
         """Stop the proxy sidecar and wait for in-flight auto downloads."""
         self._draining = True
-        if proxy_session is not None:
-            proxy_session.stop()
-        if auto is None:
-            return
-        if auto.active:
-            self._emit("info", "等待自动下载完成…（关闭浏览器不影响下载；再按一次 Ctrl+C 可放弃）")
-        # One task is one video: let it finish instead of truncating the playlist.
-        # A second Ctrl+C still cancels, and the workers are daemons, so nothing
-        # blocks interpreter exit if the process really has to go.
-        remaining = auto.finish()
-        if remaining:
-            self._emit("warning", f"{remaining} 个自动下载未完成，可稍后单独下载")
+        try:
+            if proxy_session is not None:
+                proxy_session.stop()
+            if auto is None:
+                return
+            if auto.active:
+                self._emit("info", "等待自动下载完成…（关闭浏览器不影响下载；再按一次 Ctrl+C 可放弃）")
+            # One task is one video: let it finish instead of truncating the playlist.
+            # A second Ctrl+C still cancels, and the workers are daemons, so nothing
+            # blocks interpreter exit if the process really has to go.
+            remaining = auto.finish()
+            if remaining:
+                self._emit("warning", f"{remaining} 个自动下载未完成，可稍后单独下载")
+        finally:
+            # A finished session retained by the panel must not keep its whole
+            # auto-download history alive through the capture loop reference.
+            self._ctx = None
 
     def _auto_enabled(self) -> bool:
         if self.options.auto_download is not None:
