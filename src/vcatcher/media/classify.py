@@ -11,7 +11,7 @@ can show them; the download pipeline decides what to do.
 """
 
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ..models import MediaKind
 
@@ -80,6 +80,11 @@ _MP4_SEGMENT_HINTS = re.compile(
 # ``image/png`` whose roUd chunk contains the M3U8. The optional ``kind``
 # query selects a thumbnail VTT on the same path and is not a video manifest.
 _WRAPPED_HLS_ENDPOINT = re.compile(r"/api/hls/[^/]+/?$")
+# Segment/thumbnail URLs share the prefix (for example ``seg1.png``); they are
+# never manifest candidates. The detector additionally verifies the body.
+_WRAPPED_NON_MANIFEST_EXTENSIONS = frozenset(_EXT_KINDS) | frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".vtt", ".srt", ".json", ".html", ".js"}
+)
 
 
 def normalize_mime(mime: str | None) -> str:
@@ -112,10 +117,33 @@ def classify_url(url: str, mime: str | None = None) -> MediaKind | None:
     manifest_kind = _manifest_kind(ext)
     if manifest_kind is not None:
         return manifest_kind
-    if _WRAPPED_HLS_ENDPOINT.search(parts.path) and "kind=thumbs" not in parts.query:
+    if is_wrapped_hls_candidate(url):
         return MediaKind.HLS
 
     return _kind_from_mime_or_ext(normalize_mime(mime), ext)
+
+
+def is_wrapped_hls_candidate(url: str) -> bool:
+    """Return whether a URL has the shape of a PNG-wrapped HLS *manifest*.
+
+    URL classification runs before a response body exists, so this only
+    narrows the candidate: the detector must still verify the unwrapped text
+    starts with ``#EXTM3U`` before creating a task. Segment-like extensions
+    and the ``kind=thumbs`` query (case-insensitively) are excluded up front.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if not _WRAPPED_HLS_ENDPOINT.search(parts.path):
+        return False
+    if url_path_extension(url) in _WRAPPED_NON_MANIFEST_EXTENSIONS:
+        return False
+    params = parse_qs(parts.query, keep_blank_values=True)
+    return not any(
+        key.casefold() == "kind" and any(value.strip().casefold() == "thumbs" for value in values)
+        for key, values in params.items()
+    )
 
 
 def _classify_scheme(scheme: str, mime: str | None) -> MediaKind | None:

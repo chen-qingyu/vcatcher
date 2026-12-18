@@ -1,6 +1,12 @@
 """Media recognition: URL/MIME classification plus HLS/DASH manifest parsing."""
 
-from .classify import classify_url, is_manifest, looks_like_segment, normalize_mime
+from .classify import (
+    classify_url,
+    is_manifest,
+    is_wrapped_hls_candidate,
+    looks_like_segment,
+    normalize_mime,
+)
 from .dash import (
     DashManifest,
     ManifestError,
@@ -32,6 +38,7 @@ __all__ = [
     "Variant",
     "classify_url",
     "is_manifest",
+    "is_wrapped_hls_candidate",
     "looks_like_segment",
     "normalize_mime",
     "parse_attributes",

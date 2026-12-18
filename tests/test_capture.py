@@ -437,10 +437,11 @@ def test_dash_is_enriched_with_audio_track(store, settings) -> None:
     ]
     assert task.extra["init_url"] == "https://cdn.example.com/v/v-init.mp4"
     audio = task.extra["audio"]
-    assert audio["segments"] == [
+    assert [segment["url"] for segment in audio["segments"]] == [
         "https://cdn.example.com/v/a-1.m4s",
         "https://cdn.example.com/v/a-2.m4s",
     ]
+    assert audio["segments"][0]["duration"] == 4.0
     assert "720" in str(task.extra["representation"])
 
 

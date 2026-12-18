@@ -79,6 +79,9 @@ class Segment:
     key_uri: str | None = None
     iv: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    #: HLS EXT-X-MAP in effect for this segment (URL + optional byte range).
+    init_url: str | None = None
+    init_range: tuple[int, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Render the segment as a JSON-ready dict, omitting unset fields."""
@@ -93,12 +96,17 @@ class Segment:
             data["iv"] = self.iv
         if self.extra:
             data["extra"] = self.extra
+        if self.init_url is not None:
+            data["init_url"] = self.init_url
+        if self.init_range is not None:
+            data["init_range"] = list(self.init_range)
         return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Segment:
         """Rebuild a segment from its serialised dict."""
         byte_range = data.get("byte_range")
+        init_range = data.get("init_range")
         return cls(
             idx=int(data["idx"]),
             url=str(data["url"]),
@@ -107,6 +115,8 @@ class Segment:
             key_uri=data.get("key_uri"),
             iv=data.get("iv"),
             extra=dict(data.get("extra") or {}),
+            init_url=data.get("init_url"),
+            init_range=(int(init_range[0]), int(init_range[1])) if init_range else None,
         )
 
 

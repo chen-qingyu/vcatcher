@@ -5,20 +5,26 @@ its segments, duration, DRM status and audio track before it is downloaded.
 """
 
 import logging
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import httpx
 
 from ..config import DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT, Settings
-from ..media.classify import MANIFEST_KINDS, looks_like_segment
+from ..media.classify import MANIFEST_KINDS, is_wrapped_hls_candidate, looks_like_segment
 from ..media.dash import ManifestError, parse_manifest, select_representation
-from ..media.hls import PlaylistError, parse_playlist, select_variant
-from ..media.wrapped import unwrap_png
+from ..media.hls import PlaylistError, parse_playlist, select_audio_rendition, select_variant
+from ..media.wrapped import (
+    DEFAULT_MAX_DECODED_BYTES,
+    DEFAULT_MAX_ENCODED_BYTES,
+    PNG_SIGNATURE,
+    iter_unwrap_png,
+)
 from ..models import MediaKind, MediaTask, TaskStatus, human_size, make_task_id
 from .proxy import resolve_download_proxy
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from ..store import Store
     from .cdp import MediaObservation
@@ -41,20 +47,49 @@ class ManifestFetcher:
         self.proxy = proxy
 
     def fetch(self, url: str, headers: dict[str, str]) -> str:
-        """Fetch ``url`` as text, reusing the browser's request headers."""
+        """Fetch ``url`` as bounded text, unwrapping a PNG ``roUd`` stream if present."""
         request_headers = _prepare_headers(headers, self.user_agent)
-        with httpx.Client(
-            timeout=self.timeout,
-            follow_redirects=True,
-            headers=request_headers,
-            proxy=self.proxy or None,
-        ) as client:
-            response = client.get(url)
+        with (
+            httpx.Client(
+                timeout=self.timeout,
+                follow_redirects=True,
+                headers=request_headers,
+                proxy=self.proxy or None,
+            ) as client,
+            client.stream("GET", url) as response,
+        ):
             response.raise_for_status()
-            decoded = unwrap_png(response.content)
-            if decoded is not None:
+            chunks = response.iter_bytes()
+            head = bytearray()
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                head.extend(chunk)
+                if len(head) >= len(PNG_SIGNATURE):
+                    break
+            combined = chain((bytes(head),), chunks)
+            if bytes(head).startswith(PNG_SIGNATURE):
+                decoded = b"".join(
+                    iter_unwrap_png(
+                        combined,
+                        max_encoded_bytes=DEFAULT_MAX_ENCODED_BYTES,
+                        max_decoded_bytes=DEFAULT_MAX_DECODED_BYTES,
+                    )
+                )
                 return decoded.decode("utf-8-sig")
-            return response.text
+            return _read_manifest_text(combined)
+
+
+def _read_manifest_text(chunks: Iterable[bytes]) -> str:
+    """Accumulate plain manifest text with a hard encoded-size cap."""
+    data = bytearray()
+    for chunk in chunks:
+        if not chunk:
+            continue
+        if len(data) + len(chunk) > DEFAULT_MAX_ENCODED_BYTES:
+            raise ValueError(f"播放列表响应超过大小上限（{DEFAULT_MAX_ENCODED_BYTES} 字节）")
+        data.extend(chunk)
+    return bytes(data).decode("utf-8-sig")
 
 
 def _prepare_headers(headers: dict[str, str], user_agent: str = "") -> dict[str, str]:
@@ -127,13 +162,18 @@ class MediaDetector:
             return self._handle_blob(obs)
         if self._is_tracked_fragment(obs.url, obs.page_url):
             return None
+        prefetched: str | None = None
+        if obs.kind is MediaKind.HLS and is_wrapped_hls_candidate(obs.url):
+            prefetched = self._fetch_wrapped_manifest(obs)
+            if prefetched is None:
+                return None
         resolved = self._resolve_existing(obs)
         if resolved is not None:
             return resolved
 
         task, is_new = self._load_or_create_task(obs)
         self._merge(task, obs)
-        self._prepare_task(task, is_new=is_new)
+        self._prepare_task(task, is_new=is_new, prefetched=prefetched)
         self._apply_page_signals(task)
         self._publish(task, obs, is_new=is_new)
         return task
@@ -185,13 +225,25 @@ class MediaDetector:
         )
         return task, True
 
-    def _prepare_task(self, task: MediaTask, *, is_new: bool) -> None:
+    def _fetch_wrapped_manifest(self, obs: MediaObservation) -> str | None:
+        """Fetch a wrapped candidate and keep only a verified HLS manifest."""
+        try:
+            text = self.fetcher.fetch(obs.url, obs.headers)
+            playlist = parse_playlist(text, obs.url)
+        except (httpx.HTTPError, PlaylistError, ValueError, OSError) as exc:
+            logger.debug("not a wrapped HLS manifest %s: %s", obs.url, exc)
+            return None
+        if not playlist.segments and not playlist.is_master:
+            return None
+        return text
+
+    def _prepare_task(self, task: MediaTask, *, is_new: bool, prefetched: str | None = None) -> None:
         """Enrich a manifest task, or mark a complete media file ready."""
         if task.kind in MANIFEST_KINDS and not task.segments and not task.extra.get("enrich_failed"):
             if is_new:
                 # Insert first: enrichment writes task_logs rows (FK to tasks).
                 self.store.upsert_task(task)
-            self._enrich(task)
+            self._enrich(task, prefetched=prefetched)
         elif not task.is_playlist and task.status is TaskStatus.DISCOVERED:
             task.status = TaskStatus.READY
 
@@ -237,9 +289,9 @@ class MediaDetector:
             task.cookies.update(_parse_cookie_header(cookie_header))
         task.extra.setdefault("resource_type", obs.resource_type)
 
-    def _enrich(self, task: MediaTask) -> None:
+    def _enrich(self, task: MediaTask, *, prefetched: str | None = None) -> None:
         try:
-            text = self.fetcher.fetch(task.url, task.headers)
+            text = prefetched if prefetched is not None else self.fetcher.fetch(task.url, task.headers)
             if task.kind is MediaKind.HLS:
                 self._enrich_hls(task, text)
             else:
@@ -277,6 +329,7 @@ class MediaDetector:
             }
             for variant in playlist.variants
         ]
+        audio_rendition = None
         if playlist.is_master:
             variant = select_variant(playlist)
             task.extra["master_url"] = task.url
@@ -286,16 +339,20 @@ class MediaDetector:
             media = parse_playlist(media_text, variant.uri)
             self._variant_index[variant.uri] = task.id
             self._known_manifest_pages.add(variant.uri)
+            if variant.audio_group:
+                audio_rendition = select_audio_rendition(playlist, group_id=variant.audio_group)
         else:
             media = playlist
 
         task.segments = media.segments
         task.size_bytes = None
+        task.extra.pop("init_url", None)
         task.extra.pop("init_range", None)
-        if media.init_segment is not None:
-            task.extra["init_url"] = media.init_segment.url
-            if media.init_segment.byte_range is not None:
-                task.extra["init_range"] = list(media.init_segment.byte_range)
+        first_map = media.init_segments[0] if media.init_segments else media.init_segment
+        if first_map is not None:
+            task.extra["init_url"] = first_map.url
+            if first_map.byte_range is not None:
+                task.extra["init_range"] = list(first_map.byte_range)
         task.extra["hls"] = {
             "target_duration": media.target_duration,
             "media_sequence": media.media_sequence,
@@ -304,6 +361,34 @@ class MediaDetector:
         }
         if media.has_drm:
             task.extra["drm"] = True
+        task.extra.pop("audio", None)
+        if audio_rendition is not None and audio_rendition.uri:
+            audio_text = self.fetcher.fetch(audio_rendition.uri, task.headers)
+            audio_playlist = parse_playlist(audio_text, audio_rendition.uri)
+            audio_info: dict[str, object] = {
+                "id": audio_rendition.group_id or audio_rendition.name or "audio",
+                "label": audio_rendition.name or audio_rendition.group_id or "audio",
+                "language": audio_rendition.language,
+                "channels": audio_rendition.channels,
+                "uri": audio_rendition.uri,
+                "segments": [segment.to_dict() for segment in audio_playlist.segments],
+                "duration": audio_playlist.total_duration,
+                "media_sequence": audio_playlist.media_sequence,
+                "end_list": audio_playlist.end_list,
+                "warnings": audio_playlist.warnings,
+            }
+            audio_map = (
+                audio_playlist.init_segments[0]
+                if audio_playlist.init_segments
+                else audio_playlist.init_segment
+            )
+            if audio_map is not None:
+                audio_info["init_url"] = audio_map.url
+                if audio_map.byte_range is not None:
+                    audio_info["init_range"] = list(audio_map.byte_range)
+            task.extra["audio"] = audio_info
+            if audio_playlist.has_drm:
+                task.extra["drm"] = True
 
     def _enrich_dash(self, task: MediaTask, text: str) -> None:
         manifest = parse_manifest(text, task.url)
@@ -325,6 +410,8 @@ class MediaDetector:
         task.extra["representation"] = rep.label
         task.segments = rep.segments
         task.size_bytes = None
+        task.extra.pop("init_url", None)
+        task.extra.pop("init_range", None)
         if rep.init_url:
             task.extra["init_url"] = rep.init_url
 
@@ -335,9 +422,11 @@ class MediaDetector:
                 "id": audio.id,
                 "label": audio.label,
                 "init_url": audio.init_url,
-                "segments": [seg.url for seg in audio.segments],
+                "segments": [seg.to_dict() for seg in audio.segments],
                 "duration": audio.total_duration,
             }
+        else:
+            task.extra.pop("audio", None)
         if manifest.has_drm:
             task.extra["drm"] = True
         if manifest.warnings:

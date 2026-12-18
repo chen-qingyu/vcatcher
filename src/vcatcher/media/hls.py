@@ -98,7 +98,11 @@ class HlsPlaylist:
     variants: list[Variant] = field(default_factory=list)
     renditions: list[Rendition] = field(default_factory=list)
     segments: list[Segment] = field(default_factory=list)
+    #: Last map encountered (kept for single-init callers); use the per-segment
+    #: bindings or ``init_segments`` for playlists with more than one map.
     init_segment: Segment | None = None
+    #: Every distinct EXT-X-MAP in declaration order.
+    init_segments: list[Segment] = field(default_factory=list)
     target_duration: float | None = None
     media_sequence: int = 0
     end_list: bool = False
@@ -143,6 +147,7 @@ class _PlaylistState:
     pending_duration: float | None = None
     pending_title: str = ""
     pending_range: tuple[int, int | None] | None = None
+    current_map: Segment | None = None
     current_key: KeyInfo | None = None
     discontinuity: bool = False
     # Byte-range bookkeeping: RFC 8216 allows omitting the offset.
@@ -249,11 +254,16 @@ def _consume_encryption_tag(state: _PlaylistState, tag: str, payload: str) -> bo
         uri = attrs.get("URI")
         if not uri:
             raise PlaylistError("EXT-X-MAP 缺少 URI")
-        state.playlist.init_segment = Segment(
+        init_map = Segment(
             idx=-1,
             url=urljoin(state.base_url, uri),
             byte_range=_parse_range_attr(attrs.get("BYTERANGE")),
         )
+        state.playlist.init_segment = init_map
+        state.current_map = init_map
+        key = (init_map.url, init_map.byte_range)
+        if not any((item.url, item.byte_range) == key for item in state.playlist.init_segments):
+            state.playlist.init_segments.append(init_map)
     else:
         return False
     return True
@@ -292,6 +302,8 @@ def _consume_uri(state: _PlaylistState, raw_uri: str) -> None:
             key_uri=state.current_key.uri if state.current_key else None,
             iv=state.current_key.iv if state.current_key else None,
             extra=_segment_extra(state),
+            init_url=state.current_map.url if state.current_map else None,
+            init_range=state.current_map.byte_range if state.current_map else None,
         )
     )
     state.pending_duration = None

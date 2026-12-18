@@ -154,6 +154,25 @@ class PipelineOutcome:
     already_done: bool = False
 
 
+@dataclass(slots=True)
+class _TrackPlan:
+    """Downloadable segments of one track plus its decryption/init context."""
+
+    segments: list[Segment]
+    init: Segment | None = None
+    decrypt: bool = False
+    sequence_base: int | None = None
+
+
+@dataclass(slots=True)
+class _DownloadedTrack:
+    """Aggregated result plus each init-group's own downloaded files."""
+
+    result: SegmentResult
+    groups: list[tuple[Segment | None, SegmentResult]]
+    segments: list[Segment]
+
+
 def _needs_concat_demuxer(segments: Iterable[Segment]) -> bool:
     """Return whether any segment resets PTS, which the concat demuxer fixes."""
     return any(segment.extra.get("discontinuity") for segment in segments)
@@ -475,23 +494,15 @@ class TaskPipeline:
             raise PipelineError(task.extra.get("enrich_error") or "该播放列表还没有解析出分片，请重新捕获")
 
         exe = find_ffmpeg(self.settings.ffmpeg.path)
-        init = self._init_segment(task)
+        video_plan = self._video_plan(task)
         self._log(task, f"开始下载 {len(task.segments)} 个分片")
 
-        encrypted = self._uses_aes128(task.segments)
-        sequence_base = self._media_sequence(task)
-        if encrypted:
+        if video_plan.decrypt:
             self._log(task, "分片使用 AES-128 加密，下载后自动解密")
 
         with self._downloader(task) as downloader:
-            video = downloader.download_segments(
-                task.segments,
-                work_dir / "video",
-                init=init,
-                on_progress=self.on_progress,
-                decrypt=encrypted,
-                sequence_base=sequence_base,
-            )
+            downloaded_video = self._download_track(downloader, video_plan, work_dir / "video")
+        video = downloaded_video.result
         if not video.ok:
             preview = "；".join(video.errors[:3])
             raise PipelineError(
@@ -508,29 +519,25 @@ class TaskPipeline:
         audio_plan = self._audio_plan(task)
         audio_file: Path | None = None
         if audio_plan is not None:
-            audio_init, audio_segments = audio_plan
             self._set_status(task, TaskStatus.MERGING, "")
-            self._log(task, f"下载音轨 {len(audio_segments)} 个分片")
+            self._log(task, f"下载音轨 {len(audio_plan.segments)} 个分片")
             with self._downloader(task) as downloader:
-                audio = downloader.download_segments(audio_segments, work_dir / "audio", init=audio_init)
-            if not audio.ok:
-                self._log(task, "音轨下载失败，将只保留视频轨道", "WARNING")
+                downloaded_audio = self._download_track(downloader, audio_plan, work_dir / "audio")
+            if not downloaded_audio.result.ok:
+                preview = "；".join(downloaded_audio.result.errors[:3])
+                self._log(task, f"音轨下载失败，将只保留视频轨道：{preview}", "WARNING")
             else:
-                audio_file = join_fragments(audio.files, work_dir, name="audio")
+                audio_file = self._assemble_track(exe, downloaded_audio, work_dir, name="audio")
 
         target = self._output_path(task, target_dir)
         self._log(task, f"合并中：拼接 {len(video.files)} 个分片，然后 -c copy 写入容器")
         self._set_status(task, TaskStatus.MERGING, "")
-        if _needs_concat_demuxer(task.segments):
-            self._log(task, "片段存在时间戳重置，改用 concat 解复用器合并（较慢但正确）")
-            video_file = concat_demuxer(exe, video.files, work_dir / "video.ts")
-        else:
-            video_file = join_fragments(video.files, work_dir, name="video")
+        video_file = self._assemble_track(exe, downloaded_video, work_dir, name="video")
 
         try:
             output = self._write_output(exe, video_file, audio_file, target)
         except PipelineError as exc:
-            if encrypted:
+            if video_plan.decrypt or (audio_plan is not None and audio_plan.decrypt):
                 raise PipelineError(
                     f"{exc}（分片已按 AES-128 解密，仍无法解析可能是密钥已过期，"
                     "请重新捕获页面再用新任务下载）"
@@ -595,11 +602,9 @@ class TaskPipeline:
         return candidate
 
     @staticmethod
-    def _init_segment(task: MediaTask) -> Segment | None:
-        init_url = task.extra.get("init_url")
+    def _make_init(init_url: object, raw_range: object) -> Segment | None:
         if not init_url:
             return None
-        raw_range = task.extra.get("init_range")
         byte_range: tuple[int, int] | None = None
         if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:  # noqa: PLR2004 - start,end
             try:
@@ -609,9 +614,16 @@ class TaskPipeline:
         return Segment(idx=-1, url=str(init_url), byte_range=byte_range)
 
     @staticmethod
+    def _init_segment(task: MediaTask) -> Segment | None:
+        return TaskPipeline._make_init(task.extra.get("init_url"), task.extra.get("init_range"))
+
+    @staticmethod
     def _uses_aes128(segments: list[Segment]) -> bool:
-        """Return whether segments carry an ``EXT-X-KEY`` AES-128 key (decryptable)."""
-        return any(segment.key_uri for segment in segments)
+        """Return whether any segment uses whole-segment AES-128 (not SAMPLE-AES)."""
+        return any(
+            segment.key_uri and str(segment.extra.get("encryption") or "").upper() == "AES-128"
+            for segment in segments
+        )
 
     @staticmethod
     def _media_sequence(task: MediaTask) -> int | None:
@@ -623,16 +635,123 @@ class TaskPipeline:
         return None
 
     @staticmethod
-    def _audio_plan(task: MediaTask) -> tuple[Segment | None, list[Segment]] | None:
+    def _video_plan(task: MediaTask) -> _TrackPlan:
+        segments = list(task.segments)
+        return _TrackPlan(
+            segments=segments,
+            init=TaskPipeline._init_segment(task),
+            decrypt=TaskPipeline._uses_aes128(segments),
+            sequence_base=TaskPipeline._media_sequence(task),
+        )
+
+    @staticmethod
+    def _audio_plan(task: MediaTask) -> _TrackPlan | None:
         audio = task.extra.get("audio")
         if not isinstance(audio, dict):
             return None
-        urls = [str(url) for url in (audio.get("segments") or []) if url]
-        if not urls:
+        segments: list[Segment] = []
+        for index, item in enumerate(audio.get("segments") or []):
+            if isinstance(item, str):
+                if item:
+                    segments.append(Segment(idx=index, url=item))
+            elif isinstance(item, dict):
+                try:
+                    segment = Segment.from_dict(item)
+                except KeyError, TypeError, ValueError:
+                    continue
+                if segment.url:
+                    segments.append(segment)
+        if not segments:
             return None
-        init_url = audio.get("init_url")
-        init = Segment(idx=-1, url=str(init_url)) if init_url else None
-        return init, [Segment(idx=index, url=url) for index, url in enumerate(urls)]
+        sequence = audio.get("media_sequence")
+        if not isinstance(sequence, int) or isinstance(sequence, bool):
+            hls = audio.get("hls")
+            sequence = hls.get("media_sequence") if isinstance(hls, dict) else None
+        return _TrackPlan(
+            segments=segments,
+            init=TaskPipeline._make_init(audio.get("init_url"), audio.get("init_range")),
+            decrypt=TaskPipeline._uses_aes128(segments),
+            sequence_base=sequence if isinstance(sequence, int) and not isinstance(sequence, bool) else None,
+        )
+
+    @staticmethod
+    def _init_groups(
+        segments: list[Segment], fallback_init: Segment | None
+    ) -> list[tuple[Segment | None, list[Segment]]]:
+        """Bind each segment to its own map; split at resets so every group is complete."""
+        resolved: list[tuple[Segment, Segment | None]] = []
+        for segment in segments:
+            if segment.init_url:
+                init = Segment(idx=-1, url=segment.init_url, byte_range=segment.init_range)
+            else:
+                init = fallback_init
+            resolved.append((segment, init))
+        if not any(init is not None for _, init in resolved):
+            return [(None, list(segments))]
+
+        groups: list[tuple[Segment | None, list[Segment]]] = []
+        current_init: Segment | None = None
+        current: list[Segment] = []
+        current_key: tuple[str, tuple[int, int] | None] | None = None
+        for index, (segment, init) in enumerate(resolved):
+            key = (init.url, init.byte_range) if init is not None else None
+            reset = bool(segment.extra.get("discontinuity")) and index > 0
+            if current and (key != current_key or reset):
+                groups.append((current_init, current))
+                current = []
+            if not current:
+                current_init, current_key = init, key
+            current.append(segment)
+        if current:
+            groups.append((current_init, current))
+        return groups
+
+    def _download_track(self, downloader: Downloader, plan: _TrackPlan, dest_dir: Path) -> _DownloadedTrack:
+        """Download each init group separately, keeping init files from colliding."""
+        groups = self._init_groups(plan.segments, plan.init)
+        total = SegmentResult()
+        downloaded: list[tuple[Segment | None, SegmentResult]] = []
+        for index, (init, segments) in enumerate(groups):
+            group_dir = dest_dir if len(groups) == 1 else dest_dir / f"part-{index:04d}"
+            result = downloader.download_segments(
+                segments,
+                group_dir,
+                init=init,
+                on_progress=self.on_progress,
+                decrypt=plan.decrypt,
+                sequence_base=plan.sequence_base,
+            )
+            downloaded.append((init, result))
+            total.files.extend(result.files)
+            total.completed += result.completed
+            total.skipped += result.skipped
+            total.failed += result.failed
+            total.bytes_written += result.bytes_written
+            total.decrypted += result.decrypted
+            total.errors.extend(result.errors)
+            total.statuses.update(result.statuses)
+        return _DownloadedTrack(total, downloaded, list(plan.segments))
+
+    def _assemble_track(self, exe: str, downloaded: _DownloadedTrack, work_dir: Path, *, name: str) -> Path:
+        """Join fragments, prepending each group's own init and switching at maps."""
+        groups = downloaded.groups
+        if any(init is not None for init, _ in groups):
+            parts: list[Path] = []
+            multiple = len(groups) > 1
+            for index, (init, result) in enumerate(groups):
+                if init is None:
+                    parts.extend(result.files)
+                    continue
+                part_name = f"{name}-part-{index}" if multiple else name
+                parts.append(join_fragments(result.files, work_dir, name=part_name))
+            if len(parts) == 1:
+                return parts[0]
+            return concat_demuxer(exe, parts, work_dir / f"{name}.ts")
+
+        raw_files = [path for _, result in groups for path in result.files]
+        if _needs_concat_demuxer(downloaded.segments):
+            return concat_demuxer(exe, raw_files, work_dir / f"{name}.ts")
+        return join_fragments(raw_files, work_dir, name=name)
 
     def _set_status(self, task: MediaTask, status: TaskStatus, error: str) -> None:
         task.status = status
