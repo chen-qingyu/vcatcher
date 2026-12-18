@@ -454,8 +454,20 @@ class Store:
             return []
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE page_url = ? ORDER BY created_at, id LIMIT ?",
-                (page_url, limit),
+                """
+                SELECT * FROM tasks
+                WHERE page_url = ?
+                   OR EXISTS (
+                       SELECT 1
+                       FROM json_each(
+                           CASE WHEN json_valid(extra) THEN extra ELSE '{}' END,
+                           '$.page_urls'
+                       )
+                       WHERE json_each.type = 'text' AND json_each.value = ?
+                   )
+                ORDER BY created_at, id LIMIT ?
+                """,
+                (page_url, page_url, limit),
             ).fetchall()
         return [_from_row(row) for row in rows]
 

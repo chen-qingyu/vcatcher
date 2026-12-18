@@ -13,7 +13,13 @@ import httpx
 from ..config import DEFAULT_USER_AGENT, DOWNLOAD_TIMEOUT, Settings
 from ..media.classify import MANIFEST_KINDS, is_wrapped_hls_candidate, looks_like_segment
 from ..media.dash import ManifestError, parse_manifest, select_representation
-from ..media.hls import PlaylistError, parse_playlist, select_audio_rendition, select_variant
+from ..media.hls import (
+    PlaylistError,
+    Variant,
+    parse_playlist,
+    select_audio_rendition,
+    select_variant,
+)
 from ..media.wrapped import (
     DEFAULT_MAX_DECODED_BYTES,
     DEFAULT_MAX_ENCODED_BYTES,
@@ -191,6 +197,10 @@ class MediaDetector:
         if owner:
             task = self.store.get_task(owner)
             if task is not None:
+                if obs.url not in {task.url, task.extra.get("variant_url")}:
+                    alt = task.extra.setdefault("alt_renditions", [])
+                    if isinstance(alt, list) and obs.url not in alt:
+                        alt.append(obs.url)
                 self._merge(task, obs)
                 self.store.upsert_task(task)
                 return task
@@ -252,10 +262,11 @@ class MediaDetector:
 
     def _apply_page_signals(self, task: MediaTask) -> None:
         """Attach the page's DRM and duration knowledge to the task."""
-        drm_signals = self._drm_pages.get(task.page_url)
-        if drm_signals is not None and not task.extra.get("drm"):
-            task.extra["drm"] = True
-            task.extra["drm_signals"] = drm_signals
+        for page in self._associated_pages(task):
+            drm_signals = self._drm_pages.get(page)
+            if drm_signals is not None and not task.extra.get("drm"):
+                task.extra["drm"] = True
+                task.extra["drm_signals"] = drm_signals
         self._apply_duration(task)
 
     def _publish(self, task: MediaTask, obs: MediaObservation, *, is_new: bool) -> None:
@@ -268,11 +279,24 @@ class MediaDetector:
         else:
             self._emit(self.on_update, task)
 
-    def _merge(self, task: MediaTask, obs: MediaObservation) -> None:
+    def _merge(self, task: MediaTask, obs: MediaObservation) -> None:  # noqa: C901 - observation metadata merge
         if obs.mime and not task.mime:
             task.mime = obs.mime
         if obs.page_url:
-            task.page_url = obs.page_url
+            if not task.page_url:
+                task.page_url = obs.page_url
+            elif obs.page_url != task.page_url:
+                # Keep the first page as the canonical owner, but remember
+                # every page that reused this URL so probe signals from any of
+                # them still reach the task (the title stays the first one).
+                pages = task.extra.get("page_urls")
+                known = list(pages) if isinstance(pages, list) else []
+                for page in (task.page_url, obs.page_url):
+                    if page not in known:
+                        known.append(page)
+                task.extra["page_urls"] = known
+                if task.kind in MANIFEST_KINDS:
+                    self._known_manifest_pages.update(known)
         if obs.title and not task.title:
             task.title = obs.title
         # A playlist's byte size is not the media size; only whole files count.
@@ -319,7 +343,7 @@ class MediaDetector:
             + (f"，时长 {task.duration_seconds:.1f}s" if task.duration_seconds else ""),
         )
 
-    def _enrich_hls(self, task: MediaTask, text: str) -> None:
+    def _enrich_hls(self, task: MediaTask, text: str) -> None:  # noqa: C901 - variant/audio enrichment
         playlist = parse_playlist(text, task.url)
         task.extra["variants"] = [
             {
@@ -389,6 +413,37 @@ class MediaDetector:
             task.extra["audio"] = audio_info
             if audio_playlist.has_drm:
                 task.extra["drm"] = True
+        if playlist.is_master:
+            self._absorb_variant_tasks(task, playlist.variants)
+
+    def _absorb_variant_tasks(self, task: MediaTask, variants: list[Variant]) -> None:
+        """Fold leaf media-playlist tasks into the master that declares them."""
+        for variant in variants:
+            uri = str(variant.uri)
+            self._variant_index[uri] = task.id
+            self._known_manifest_pages.add(uri)
+            leaf_id = make_task_id(uri)
+            if leaf_id == task.id:
+                continue
+            leaf = self.store.get_task(leaf_id)
+            if leaf is None or leaf.kind is not MediaKind.HLS or leaf.extra.get("master_url"):
+                continue
+            if leaf.status not in {TaskStatus.DISCOVERED, TaskStatus.READY, TaskStatus.FAILED}:
+                continue
+            was_tracked = leaf.id in self.session_ids
+            leaf.status = TaskStatus.SKIPPED
+            leaf.error = f"同一媒体已由 master 任务 {task.id} 接管"
+            leaf.extra["merged_into"] = task.id
+            self.store.delete_task(leaf.id)
+            if leaf.id in self.session_ids:
+                self.session_ids.remove(leaf.id)
+            if leaf.id in self._manifest_task_ids:
+                self._manifest_task_ids.remove(leaf.id)
+            task.extra.setdefault("absorbed_leaf_tasks", []).append(leaf.id)
+            if was_tracked:
+                # Lets the session/auto-downloader withdraw the stale leaf
+                # candidate while the master becomes the single owner.
+                self._emit(self.on_update, leaf)
 
     def _enrich_dash(self, task: MediaTask, text: str) -> None:
         manifest = parse_manifest(text, task.url)
@@ -630,7 +685,12 @@ class MediaDetector:
         The page probe can spot the ``blob:`` sink before the manifest request
         arrives; once we know the real stream, the placeholder is redundant.
         """
-        for placeholder in self._page_tasks(manifest_task.page_url):
+        placeholders = {
+            placeholder.id: placeholder
+            for page in self._associated_pages(manifest_task)
+            for placeholder in self._page_tasks(page)
+        }
+        for placeholder in placeholders.values():
             if (
                 placeholder.id == manifest_task.id
                 or placeholder.source != "mse"
@@ -658,7 +718,7 @@ class MediaDetector:
         tasks: list[MediaTask] = []
         for task_id in self.session_ids:
             task = self.store.get_task(task_id)
-            if task is not None and task.page_url == page_url:
+            if task is not None and self._belongs_to_page(task, page_url):
                 tasks.append(task)
         return tasks
 
@@ -668,12 +728,31 @@ class MediaDetector:
             task = self.store.get_task(task_id)
             if (
                 task is not None
-                and task.page_url == page_url
+                and self._belongs_to_page(task, page_url)
                 and task.kind in MANIFEST_KINDS
                 and task.segments
             ):
                 tasks.append(task)
         return tasks
+
+    @staticmethod
+    def _belongs_to_page(task: MediaTask, page_url: str) -> bool:
+        if task.page_url == page_url:
+            return True
+        pages = task.extra.get("page_urls")
+        return isinstance(pages, list) and page_url in pages
+
+    @staticmethod
+    def _associated_pages(task: MediaTask) -> list[str]:
+        pages: list[str] = []
+        if task.page_url:
+            pages.append(task.page_url)
+        extra = task.extra.get("page_urls")
+        if isinstance(extra, list):
+            for page in extra:
+                if isinstance(page, str) and page and page not in pages:
+                    pages.append(page)
+        return pages
 
     def _track(self, task: MediaTask) -> None:
         if task.id not in self.session_ids:
@@ -682,7 +761,7 @@ class MediaDetector:
     def _find_alternate_rendition(self, url: str, page_url: str) -> MediaTask | None:
         for task_id in self._manifest_task_ids:
             task = self.store.get_task(task_id)
-            if task is None or task.page_url != page_url:
+            if task is None or not self._belongs_to_page(task, page_url):
                 continue
             for variant in task.extra.get("variants") or []:
                 if isinstance(variant, dict) and variant.get("uri") == url:
@@ -704,8 +783,7 @@ class MediaDetector:
         pages: set[str] = set()
         for kind in ("hls", "dash"):
             for task in self.store.list_tasks(kind=kind, limit=200):
-                if task.page_url:
-                    pages.add(task.page_url)
+                pages.update(MediaDetector._associated_pages(task))
                 if task.segments and task.id not in self._manifest_task_ids:
                     self._manifest_task_ids.append(task.id)
                 for variant in task.extra.get("variants") or []:

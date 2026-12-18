@@ -7,6 +7,7 @@ from support import Assets, MediaServer
 
 from vcatcher.capture.cdp import MediaObservation
 from vcatcher.capture.detector import MediaDetector
+from vcatcher.download.auto import AutoDownloader
 from vcatcher.download.ffmpeg import probe
 from vcatcher.download.pipeline import TaskPipeline
 from vcatcher.media.hls import parse_playlist
@@ -228,6 +229,31 @@ def test_external_audio_is_downloaded_decrypted_and_muxed(
         assert media.state.count("/hlsaudio/voice.key") == 1
         decrypted_audio = settings.work_dir / task.id / "audio" / "00000.enc"
         assert decrypted_audio.read_bytes() == plain
+
+
+def test_leaf_variant_seen_before_master_is_absorbed_without_stale_auto_candidate(store, settings) -> None:
+    base = "https://cdn.example.com/v/late/"
+    master_url = base + "master.m3u8"
+    leaf_url = base + "low/index.m3u8"
+    master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nlow/index.m3u8\n"
+    long_media = "#EXTM3U\n#EXT-X-TARGETDURATION:120\n#EXTINF:120.0,\nvideo0.ts\n#EXT-X-ENDLIST\n"
+    fetcher = FakeFetcher({leaf_url: long_media, master_url: master})
+    auto = AutoDownloader(store, settings, settle=60.0)
+    detector = MediaDetector(store, settings, fetcher=fetcher, on_new=auto.offer, on_update=auto.offer)
+    page = "https://site.example/watch/late"
+    leaf = detector.handle(MediaObservation(url=leaf_url, kind=MediaKind.HLS, page_url=page))
+    assert leaf is not None and leaf.status is TaskStatus.READY
+    assert set(auto._candidates[page]) == {leaf.id}
+
+    master_task = detector.handle(MediaObservation(url=master_url, kind=MediaKind.HLS, page_url=page))
+    assert master_task is not None and master_task.status is TaskStatus.READY
+    assert [task.id for task in store.list_tasks(kind="hls")] == [master_task.id]
+    assert store.get_task(leaf.id) is None
+    assert detector._variant_index[leaf_url] == master_task.id
+    assert leaf.id in master_task.extra["absorbed_leaf_tasks"]
+    # The previous leaf candidate was withdrawn; the master is the only one left.
+    assert set(auto._candidates[page]) == {master_task.id}
+    assert auto._deadlines[page] > 0
 
 
 def test_pipeline_downloads_each_map_and_switches_init_between_groups(

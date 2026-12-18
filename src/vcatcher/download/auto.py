@@ -110,6 +110,15 @@ class AutoDownloader:
         event: AutoEvent | None = None
         with self._lock:
             if reason:
+                # A task that became ineligible after it was queued (for
+                # example a variant leaf superseded and marked SKIPPED) must
+                # not remain a stale candidate. DRM is not a rejection reason.
+                candidates = self._candidates.get(key)
+                if candidates is not None:
+                    candidates.pop(task.id, None)
+                    if not candidates:
+                        self._candidates.pop(key, None)
+                        self._deadlines.pop(key, None)
                 if notable and task.id not in self._announced:
                     self._announced.add(task.id)
                     self._announced_order.append(task.id)
