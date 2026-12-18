@@ -63,46 +63,29 @@ def _install_flaky_scheduler_threads(monkeypatch, predicate) -> list[str]:
     return attempted
 
 
-def test_start_download_failure_releases_claim_and_can_be_retried(store, settings, monkeypatch) -> None:
-    client = TestClient(create_app(settings, store, token=TOKEN))
-    with MediaServer() as server:
-        server.state.add("/retry.mp4", b"0123456789" * 16)
-        task = _add_task(store, server.url("/retry.mp4"), title="重试")
-        attempted = _install_flaky_scheduler_threads(monkeypatch, lambda name: name.endswith(task.id))
-        failed = client.post(f"/api/tasks/{task.id}/download", headers=AUTH)
-        assert failed.status_code == 500
-        assert "无法启动下载线程" in failed.json()["detail"]
-        app = client.app
-        assert app.state.jobs.running() == {}  # type: ignore[attr-defined]
-        assert app.state.jobs.get(task.id).status == "failed"  # type: ignore[attr-defined]
-        assert len(attempted) == 1
-        assert client.delete(f"/api/tasks/{task.id}", headers=AUTH).status_code == 200
-
-
-def test_retry_after_start_failure_succeeds(store, settings, monkeypatch, media_assets) -> None:
+def test_start_failure_releases_claim_and_retry_succeeds(store, settings, monkeypatch, media_assets) -> None:
     client = TestClient(create_app(settings, store, token=TOKEN))
     with MediaServer() as server:
         payload = media_assets.clip.read_bytes()
         server.state.add("/retry2.mp4", payload)
         task = _add_task(store, server.url("/retry2.mp4"), title="重试成功")
-        attempts: list[str] = []
-        real_thread = threading.Thread
+        failed_once = False
 
-        class FlakyThread:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                self.inner = real_thread(*args, **kwargs)
+        def fail_first(_name: str) -> bool:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                return True
+            return False
 
-            def start(self) -> None:
-                attempts.append("call")
-                if len(attempts) == 1:
-                    raise RuntimeError("cannot start new thread")
-                self.inner.start()
-
-        import vcatcher.download.scheduler as scheduler_module
-
-        monkeypatch.setattr(scheduler_module, "threading", SimpleNamespace(Thread=FlakyThread))
+        attempted = _install_flaky_scheduler_threads(monkeypatch, fail_first)
         first = client.post(f"/api/tasks/{task.id}/download", headers=AUTH)
         assert first.status_code == 500
+        assert "无法启动下载线程" in first.json()["detail"]
+        assert len(attempted) == 1
+        jobs = client.app.state.jobs  # type: ignore[attr-defined]
+        assert jobs.running() == {}
+        assert jobs.get(task.id).status == "failed"
         second = client.post(f"/api/tasks/{task.id}/download", headers=AUTH)
         assert second.status_code == 202, second.text
         job = _wait_job(client, task.id)

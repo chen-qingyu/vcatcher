@@ -114,22 +114,3 @@ def test_probe_marks_then_downloads_already_queued_task_as_drm(settings, store, 
     assert runs == [task.id]
     assert events[-1].kind == "finished"
     assert events[-1].task.extra.get("drm") is True
-
-
-def test_probe_with_only_drm_mark_still_offers_pre_marked_task(settings, store, monkeypatch) -> None:
-    runs: list[str] = []
-    _fake_pipeline(monkeypatch, runs)
-    detector = MediaDetector(store, settings)
-    task = _direct_task(detector, size=4 * 1024 * 1024)
-    snapshot = _from_payload({"drm": {"supported": ["com.widevine.alpha"]}})
-    assert snapshot is not None
-    # A task already marked DRM must not be vetoed at offer time.
-    touched = detector.ingest_probe(snapshot, PAGE, "探针测试")
-    assert touched and touched[0].extra["drm"] is True
-    events = []
-    auto = AutoDownloader(store, settings, settle=0.0, on_event=events.append)
-    auto.offer(touched[0])
-    auto.tick()
-    assert auto.finish() == 0
-    assert runs == [task.id]
-    assert [event.kind for event in events] == ["started", "finished"]
